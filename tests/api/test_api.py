@@ -155,3 +155,74 @@ def test_solver_failure_returns_generic_500_without_leaking_details(monkeypatch,
     assert detail["code"] == "solver_failure"
     assert "internal solver detail" not in resp.text
     assert "Traceback" not in resp.text
+
+
+import time as std_time
+
+from app.domain.optimizer import FallbackInfo, OptimizationOutcome
+
+
+def test_degenerate_returns_api_returns_fallback_body_and_headers(fast_client):
+    raw = ("date,A,B,C\n" + "".join(
+        f"2024-01-{i:02d},0.01,0.02,0.005\n" for i in range(1, 7)
+    )).encode()
+    resp = post_sample(fast_client, raw, risk="0.02", max_weight="0.4")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body) == {"optimal_portfolio", "fallback"}
+    fb = body["fallback"]
+    assert fb["used"] is True
+    assert fb["reason"] == "degenerate_cvar_ratio"
+    assert fb["objective"] == "max_return_cvar_cap"
+    assert "CVaR95 ratio is undefined" in fb["message"]
+    assert fb["risk_level"] == pytest.approx(0.02)
+    assert isinstance(fb["achieved_cvar"], float)
+    assert resp.headers["X-Optimization-Fallback"] == "degenerate_cvar_ratio"
+    assert resp.headers["X-Optimization-Objective"] == "max_return_cvar_cap"
+    w = np.array(list(body["optimal_portfolio"].values()))
+    assert w.sum() == pytest.approx(1.0, abs=1e-6)
+    assert np.all(w <= 0.4 + 1e-6)
+
+
+def test_fallback_outcome_rendered_in_body_and_headers(monkeypatch, fast_client, sample_csv_bytes):
+    def fake_optimizer(*args, **kwargs):
+        return OptimizationOutcome(
+            weights=[1 / 12] * 12,
+            objective="max_return_cvar_cap",
+            achieved_cvar=0.02,
+            min_cvar=0.0125,
+            iterations=0,
+            solver_status=0,
+            fallback=FallbackInfo("max_iterations", "max_return_cvar_cap", "iteration limit"),
+        )
+
+    monkeypatch.setattr("app.api.routes.optimize_portfolio", fake_optimizer)
+    resp = post_sample(fast_client, sample_csv_bytes)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body) == {"optimal_portfolio", "fallback"}
+    assert body["fallback"]["reason"] == "max_iterations"
+    assert body["fallback"]["objective"] == "max_return_cvar_cap"
+    assert body["fallback"]["message"] == "iteration limit"
+    assert resp.headers["X-Optimization-Fallback"] == "max_iterations"
+
+
+def test_outer_timeout_returns_504_request_timeout(monkeypatch):
+    raw = b",A,B\n2024-01-01,0.1,0.2\n2024-01-02,0.3,0.4\n"
+    slow_client = TestClient(create_app(replace(
+        Settings(), default_min_observations=2, request_timeout_s=0.05,
+    )))
+
+    def slow_optimizer(*args, **kwargs):
+        std_time.sleep(0.3)
+        return OptimizationOutcome(
+            weights=[0.5, 0.5], objective="cvar_ratio", achieved_cvar=0.005,
+            min_cvar=0.005, iterations=1, solver_status=0, fallback=None,
+        )
+
+    monkeypatch.setattr("app.api.routes.optimize_portfolio", slow_optimizer)
+    resp = post_sample(slow_client, raw, risk="1.0", max_weight="1.0")
+    assert resp.status_code == 504
+    detail = resp.json()["detail"]
+    assert detail["code"] == "request_timeout"
+    assert "Traceback" not in resp.text

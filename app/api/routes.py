@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import anyio
 import polars as pl
 from fastapi import APIRouter, File, Form, Header, Request, Response, UploadFile
 
-from app.api.schemas import OptimizePortfolioResponse
+from app.api.schemas import FallbackResponse, OptimizePortfolioResponse
 from app.auth import Principal, resolve_principal
 from app.config import EffectiveSettings, OverrideFields, Settings, resolve_effective_settings
 from app.domain.csv_parser import parse_returns_csv
 from app.domain.optimizer import OptimizationOutcome, optimize_portfolio
-from app.errors import FileTooLargeError, UnsupportedFileTypeError
+from app.errors import FileTooLargeError, RequestTimeoutError, UnsupportedFileTypeError
 
 router = APIRouter()
 
@@ -52,7 +53,11 @@ def ready() -> dict[str, str]:
     return {"status": "ready"}
 
 
-@router.post("/optimize-portfolio", response_model=OptimizePortfolioResponse)
+@router.post(
+    "/optimize-portfolio",
+    response_model=OptimizePortfolioResponse,
+    response_model_exclude_none=True,
+)
 async def optimize_portfolio_endpoint(
     request: Request,
     response: Response,
@@ -86,9 +91,20 @@ async def optimize_portfolio_endpoint(
             context={"limit": effective.max_upload_bytes, "observed": len(raw)},
         )
 
-    tickers, outcome = await anyio.to_thread.run_sync(
-        _parse_and_optimize, raw, effective, risk_level, max_weight, deadline
-    )
+    try:
+        async with asyncio.timeout(effective.request_timeout_s):
+            tickers, outcome = await anyio.to_thread.run_sync(
+                _parse_and_optimize,
+                raw,
+                effective,
+                risk_level,
+                max_weight,
+                deadline,
+                abandon_on_cancel=True,
+            )
+    except TimeoutError as exc:
+        raise RequestTimeoutError("Request exceeded the 45-second processing limit") from exc
+
     weights_raw = pl.DataFrame([outcome.weights], schema=tickers, orient="row").to_dicts()[0]
     weights_dict = {k: float(v) for k, v in weights_raw.items()}
 
@@ -97,4 +113,15 @@ async def optimize_portfolio_endpoint(
         outcome.fallback.reason if outcome.fallback else "none"
     )
     response.headers["X-CVaR95-Achieved"] = f"{outcome.achieved_cvar:.8f}"
-    return OptimizePortfolioResponse(optimal_portfolio=weights_dict)
+
+    fallback = None
+    if outcome.fallback is not None:
+        fallback = FallbackResponse(
+            used=True,
+            reason=outcome.fallback.reason,
+            objective=outcome.fallback.objective,
+            message=outcome.fallback.message,
+            achieved_cvar=float(outcome.achieved_cvar),
+            risk_level=float(risk_level),
+        )
+    return OptimizePortfolioResponse(optimal_portfolio=weights_dict, fallback=fallback)

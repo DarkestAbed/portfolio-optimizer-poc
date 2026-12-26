@@ -1,34 +1,34 @@
-# Portfolio Optimization Service — Design Specification
+# Portfolio Optimization Service — Design Specification (v2)
 
 **Date:** 2026-12-25
-**Status:** Proposed — awaiting human approval. No product code is written until this design is approved (Superpowers brainstorming gate).
+**Version:** 2.0 — supersedes v1 of this file. All v1 approach decisions are replaced by the v2/v3 research and the confirmed decisions below.
+**Status:** Design updated from user-confirmed decisions; ready for final review, then `superpowers:writing-plans`. No product code is written until implementation begins under TDD.
 **Software repo:** `/home/javi/Code/interviews/fintual-remote-r1/solution` (git, user "The Darkest Abed <thedarkestabed@gmail.com>")
-**Research input:** `docs/research/20261225-portfolio-optimization-techniques.md` (in this repo; identical copy at workspace root `docs/research/`)
-**Source exercise:** `20261225-fintual-problem.md`, Pregunta 1 (plus the production deployment/architecture expectations of Pregunta 2)
+**Research inputs:** `docs/research/20261225-portfolio-optimization-techniques-v3.md` (authoritative), plus v2 and v1 for metric/package background.
+**Confirmed decisions (user, 2026-12-25):** Polars `has_header=True` pipeline + reserved duplicate handling; custom error classes incl. explicit NaN/Inf alerts; admin-key runtime overrides; runtime `.env` API-key validation/roles; fallback chain and response signalling; CVaR95 empirical risk metric + max return/CVaR95 ratio LP objective.
 
 ---
 
 ## 1. Intent and why
 
-Fintual's exercise asks for a Python REST service that estimates an optimal portfolio from daily asset returns and publishes it publicly:
+Fintual's Pregunta 1 asks for a Python REST service that receives daily asset returns (CSV), `risk_level`, and `max_weight` via multipart form data on `POST /optimize-portfolio`, returns optimal portfolio weights as JSON, includes a README explaining the model, and is deployed to a public URL. Pregunta 2 asks for a scalable production architecture.
 
-- `POST /optimize-portfolio`, `multipart/form-data`
-- `file`: CSV of daily returns (tickers in header columns, dates in rows — matching `returns.csv`)
-- `risk_level`: float, maximum allowed risk
-- `max_weight`: float, maximum weight per asset
-- Response: `{"optimal_portfolio": {"ticker": weight, ...}}`
+This v2 design is production-oriented rather than fitted to the sample `returns.csv`:
 
-The exercise leaves the risk metric, objective, and optimization model to us, and requires a repository with a README explaining the choice plus a publicly accessible deployed URL. Pregunta 2 asks for a scalable production architecture.
+- **Risk model:** empirical CVaR95 (Rockafellar-Uryasev LP), which is coherent, convex, tail-sensitive, and needs no covariance/normality assumption.
+- **Objective:** maximum expected return / CVaR95 ratio under the CVaR95 budget (`risk_level`), full investment, long-only, and per-asset cap (`max_weight`), solved by Dinkelbach LPs with SciPy's built-in HiGHS solver.
+- **I/O:** Polars with `has_header=True` strictly; all headers are tickers (after the date/index column); exhaustive validation; custom error classes; no pandas.
+- **Guardrails:** strict CSV extension, upload/size/shape limits, 45 s deadline -> 504, safe error mapping/no code execution, optional runtime API keys with roles/features, admin-only payload overrides with hard ceilings.
+- **Fallbacks:** deterministic, explicitly signalled chain (CVaR ratio -> max-return-under-cap LP -> min-CVaR seed); never silent; never used for invalid input, auth, or timeout.
 
-**Why this design:** we want a model that is financially defensible, numerically reliable, easy for a client to interpret, testable with TDD, and deployable as a small stateless service. The sample universe is 12 ETFs with 501 daily observations; the model must also behave correctly for arbitrary valid CSVs and clearly reject invalid or infeasible inputs.
+**Success criteria:**
 
-**Success looks like:**
-
-1. The exact sample `curl` returns HTTP 200 with all 12 tickers and finite weights satisfying the constraints.
-2. The model uses `risk_level` and `max_weight` meaningfully (not silently ignored), and clearly reports infeasibility.
-3. `pytest`, `ruff check`, and `pyflakes` pass in CI; tests follow TDD (failing test first).
-4. README explains the method, units, formulas, assumptions, limitations, API, and how to run/test/deploy; includes the live URL.
-5. The service is deployed to a public HTTPS URL with a tested Docker image, health checks, structured logging, and a reproducible CI/CD path.
+1. The sample `curl` (`risk_level=1.0`, `max_weight=0.15`) returns 200 with all 12 tickers in header order and weights satisfying sum=1, `0 <= w <= max_weight`, and CVaR95 <= `risk_level`.
+2. Invalid/unsafe/incomplete inputs return structured 4xx errors with custom codes/messages; NaN/Inf errors name offending tickers/dates; non-CSV files return 415.
+3. Admin API key overrides are applied at runtime within hard ceilings; regular/anonymous overrides are rejected; invalid keys are rejected; no key secret is logged.
+4. Fallback paths are computed, tested, and surfaced in `fallback` response JSON and headers; deadlines return 504.
+5. `pytest`, `ruff check`, `pyflakes` pass; tests follow TDD (failing test first); README documents model/units/limits/headers/keys/fallbacks/errors/deployment; service is live at a public HTTPS URL.
+6. Runtime dependencies stay minimal: fastapi, uvicorn, python-multipart, polars, numpy, scipy, python-dotenv. No CVXPY/PyPortfolioOpt/Riskfolio/skfolio/pandas in production.
 
 ---
 
@@ -36,391 +36,494 @@ The exercise leaves the risk metric, objective, and optimization model to us, an
 
 ### Goals
 
-- Implement the endpoint and contract below with strict input validation and deterministic output.
-- Optimize a long-only, fully invested portfolio: maximum Sharpe ratio subject to an annualized volatility budget and a per-asset weight cap.
-- Handle the sample CSV edge cases (unnamed first header cell, all-empty leading row, decimal returns, CRLF/BOM, whitespace).
-- Report infeasible constraints as HTTP 422 with a machine-readable error code and useful message (e.g., minimum achievable volatility or required `max_weight >= 1/N`).
-- Provide unit tests for parsing, math/optimizer, and API integration tests with `TestClient` on real solver code (no solver mocks).
-- Provide `README.md`, `Dockerfile`, GitHub Actions CI, and deployment instructions/configuration for Cloud Run (primary) with Fly.io as an exercise fallback.
-- Keep the code small, layered by responsibility (HTTP vs domain parsing vs optimization), and easy to hold in context.
+- Implement the contract, validation, CVaR95 LP model, Dinkelbach fallback chain, Polars strict parser, custom error classes, API-key resolution, and admin overrides described below.
+- Be dataset-agnostic: dynamic N/T, configurable default limits and hard ceilings, ISO date validation/sorting, no hard-coded sample values.
+- Deterministic output for identical input + same service version/settings; pinned dependencies.
+- Clear user communication: explicit error bodies/context, fallback metadata/headers, README/OpenAPI.
+- Dockerized, CI-tested, deployed publicly with health checks, structured logs, and metrics.
 
-### Non-goals (v1)
+### Non-goals (v2)
 
-- Authentication, API keys, user accounts, multi-tenancy, billing, quotas (gateway-level future work).
-- Persistence/database, historical audit storage, client data retention.
-- Frontend, dashboard, batch/bulk optimization, scheduled rebalancing.
-- Short selling, leverage, transaction costs, taxes, turnover constraints, liquidity constraints.
-- Benchmark-relative risk (beta/tracking error), Black-Litterman views, factor models, robust optimization.
-- CVaR/VaR risk metric in v1 (documented extension; see research report).
-- Real-time market data ingestion; the only input is the uploaded CSV.
-- A full separate Pregunta 2 deliverable document (the spec includes the production architecture summary; Pregunta 2 can expand it later).
+- Authentication requirement for the POC (API key header is optional; invalid provided keys are rejected when keys are configured).
+- User accounts, billing, rate limiting in-app (gateway/edge concern), persistence/database, frontend.
+- Short selling, leverage, transaction costs/taxes, turnover constraints, liquidity constraints.
+- Benchmark-relative risk (beta/tracking error), Black-Litterman views, factor models, robust/DRO CVaR, EVaR, CDaR, multi-period rebalancing.
+- Real-time market data; only uploaded CSV is used.
+- Arbitrary algorithm-parameter overrides (alpha, solver, timeout) via payload; admin overrides are limited to four dataset limits.
+- Full separate Pregunta 2 document (this spec includes the production architecture section).
 
-### Anti-goals (failure modes we must prevent)
+### Anti-goals
 
-- Returning weights that violate `sum=1`, `w >= 0`, `w <= max_weight`, or `vol <= risk_level` beyond tolerance.
-- Silently ignoring `risk_level` or `max_weight`, or accepting an infeasible problem without a clear error.
-- Returning `NaN`, `Infinity`, missing tickers, or duplicate ticker keys.
-- HTTP 500 for malformed client input; leaking stack traces or raw client return data in responses/logs.
-- Hand-rolling a general-purpose LP/QP/SOCP solver in production.
-- Nondeterministic outputs for identical inputs (e.g., unseeded randomness).
-- Over-engineering (microservices, queues, databases, Kubernetes) for one stateless synchronous endpoint.
+- Reading CSV with `has_header=False` or treating the header row as data.
+- Silent data imputation, silent fallback, silent constraint violations, or accepting NaN/Inf.
+- Returning weights that fail sum/bounds/CVaR/finite post-checks.
+- 500s for malformed client input; raw Polars exception text/data values in responses/logs; API key secrets in logs.
+- Letting admin overrides exceed hard ceilings or raise the 45 s timeout.
+- Hand-rolled LP solvers; runtime inclusion of heavy finance libraries; nondeterministic randomness.
+- Returning a fallback result after the deadline instead of 5xx.
 
 ---
 
-## 3. Constraints and project-wide requirements
+## 3. Confirmed decisions and project-wide constraints
 
-- **Language/runtime:** Python 3.14 (existing `.venv` via `uv`, `.python-version` = 3.14). Lock with `uv.lock`; CI and Docker use `uv sync --frozen`.
-- **Existing bootstrap:** `solution/` has FastAPI, Uvicorn, PyTest, httpx, ruff, pyflakes as dependencies/dev-dependencies. Follow established `pyproject.toml` config (`py314`, line length 100, ruff rules `E,F,I,UP,B`, pytest `testpaths=["tests"]`).
-- **Runtime dependencies to add:** `python-multipart` (FastAPI Form/File parsing), `numpy`, `cvxpy`. Keep `fastapi`, `uvicorn`. No pandas/PyPortfolioOpt/Riskfolio-Lib/skfolio in runtime.
-- **Dev dependencies:** existing `pytest`, `httpx`, `ruff`, `pyflakes`; no additional test framework required.
-- **Numeric conventions:**
-  - Returns in CSV are decimal daily simple returns (e.g., `-0.00668`), not percentages.
-  - `TRADING_DAYS = 252`.
-  - Expected returns: arithmetic annualized mean `mu = mean(R, axis=0) * 252`.
-  - Covariance: sample covariance `cov = np.cov(R, rowvar=False, ddof=1) * 252` (for `N=1`, `R[:,0].var(ddof=1)*252` as a 1x1 matrix). No shrinkage in v1 (documented future work).
-  - Risk: annualized portfolio volatility `sqrt(w^T cov w)` (decimal; `0.15` = 15%).
-  - Risk-free rate: `rf = 0.0` (not supplied by the contract; documented).
-  - Constraints: `sum(w)=1`, `0 <= w_i <= max_weight`, `sqrt(w^T cov w) <= risk_level`.
-  - Objective: maximum Sharpe `mu^T w / sqrt(w^T cov w)` subject to the constraints (see section 5.3).
-- **Numeric tolerances:** `FEASIBILITY_TOL = 1e-6` for final post-checks (sum, bounds, risk); `WEIGHT_CLAMP_EPS = 1e-9`; Dinkelbach `SHARPE_TOL = 1e-9`, `MAX_ITER = 50`; solver `CLARABEL`.
-- **Determinism:** same input bytes and form values produce numerically identical weights. Solver settings fixed; no randomness.
-- **Pytest import path:** add `pythonpath = ["."]` to `[tool.pytest.ini_options]` in `pyproject.toml` (alongside existing `testpaths = ["tests"]` and `addopts = "-ra"`) so `import app...` works without packaging the project.
-- **Limits/defaults (env-configurable, document in README):** `MAX_UPLOAD_BYTES=5_242_880` (5 MiB), `MAX_ASSETS=500`, `MAX_OBSERVATIONS=100_000`; reject beyond limits with 422 (file size 413).
-- **API response shape:** top-level key `optimal_portfolio` only; all CSV tickers present, in header order, including zero weights. Do not add extra top-level keys to the 200 response.
-- **No secrets required** by the service; deployment uses platform IAM/OIDC in CI (no long-lived cloud keys committed).
-- **Git:** work happens in `solution/` on a feature branch (not `master`) once implementation starts; commits by "The Darkest Abed <thedarkestabed@gmail.com>".
+### 3.1 Confirmed decisions (user, 2026-12-25)
+
+1. **Header duplicate handling:** always read CSV with `has_header=True`; reject Polars reserved de-duplication suffix `_duplicated_\d+$`; catch `DuplicateError`; strip ticker names then reject blank/duplicates; document that tickers must not end with `_duplicated_<digits>`. No `has_header=False` anywhere.
+2. **Admin overrides:** allowlisted optional multipart form fields `min_observations`, `max_assets`, `max_observations`, `max_cells`; only for keys with `admin_overrides` feature; validated against hard ceilings/floors; `max_upload_bytes` stays a global middleware/gateway limit, not a form override; timeout not overridable.
+3. **API-key policy:** `X-API-Key` optional header; no header -> anonymous defaults; keys configured + provided invalid key -> 401; no keys configured -> open POC mode (header ignored); regular keys have configured features (POC none extra); admin key has `admin_overrides`. Keys/env loaded from non-committed `.env`/platform env at cold start.
+4. **Fallback response shape:** normal 200 body is exactly `{"optimal_portfolio": {...}}`; fallback 200 body adds top-level `fallback` object; all 200 responses include `X-Optimization-Objective`, `X-Optimization-Fallback`, `X-CVaR95-Achieved` (plus `X-Request-ID`); errors use `{"detail": {"code", "message", "context"}}`; deadline/time-limit -> 504 `request_timeout`.
+5. **Model:** empirical CVaR95 (RU, `alpha=0.05`, daily loss fraction) + max expected return / CVaR95 ratio via Dinkelbach LP; fallback chain as section 5.5; SciPy HiGHS only.
+
+### 3.2 Dependencies and tooling
+
+- **Python:** 3.14 (uv, `.venv`, `.python-version`); lock with `uv.lock`; CI/Docker `uv sync --frozen`.
+- **Runtime dependencies to add:** `python-multipart`, `polars`, `numpy`, `scipy`, `python-dotenv`. Existing: `fastapi`, `uvicorn`. Explicitly excluded from runtime: `cvxpy`, `pyportfolioopt`, `riskfolio-lib`, `skfolio`, `pandas`, `arch`, `quantstats`, `pydantic-settings`.
+- **Dev dependencies:** existing `pytest`, `ruff`, `pyflakes`; `httpx` currently installed but Starlette 1.11.2 `TestClient` emitted `StarletteDeprecationWarning: Using httpx with starlette.testclient is deprecated; install httpx2 instead`. Plan should add `httpx2` (PyPI 2.18.2 exists) and verify tests import/use `TestClient` without warnings; keep `httpx` only if required by tooling. No other test framework required.
+- **Lint/test config:** ruff `py314`, line length 100, rules `E,F,I,UP,B`; pytest `testpaths=["tests"]`, `addopts="-ra"`, and add `pythonpath=["."]` so `import app...` works without packaging. Remove uv placeholder `main.py`; replace README placeholder.
+- **Numeric constants (module-level, not env-overridable unless listed):**
+  - `CVAR_ALPHA = 0.05` (tail probability; confidence 95%)
+  - `CVAR_ZERO_EPS = 1e-12`
+  - `FEASIBILITY_TOL = 1e-6`
+  - `WEIGHT_CLAMP_EPS = 1e-9`
+  - `DINKELBACH_MAX_ITER = 20`
+  - `DINKELBACH_TOL = 1e-9`
+  - `TRADING_DAYS = 252` (display/diagnostics only; CVaR model stays per-period)
+  - `SOLVER_METHOD = "highs"`, `SOLVER_PRESOLVE = True`; no unknown HiGHS options.
+- **Env defaults (exact names/values):**
+  - `ENV_FILE=.env`
+  - `DEFAULT_MIN_OBSERVATIONS=60`
+  - `DEFAULT_MAX_ASSETS=500`
+  - `DEFAULT_MAX_OBSERVATIONS=10000`
+  - `DEFAULT_MAX_CELLS=1000000`
+  - `HARD_MIN_OBSERVATIONS_FLOOR=2`
+  - `HARD_MAX_ASSETS=5000`
+  - `HARD_MAX_OBSERVATIONS=100000`
+  - `HARD_MAX_CELLS=10000000`
+  - `MAX_UPLOAD_BYTES=10485760` (10 MiB; global hard, not admin form override)
+  - `REQUEST_TIMEOUT_S=45`
+  - `SOLVER_DEADLINE_MARGIN_S=1.0`
+  - `API_KEYS_JSON` (unset/empty => open POC mode)
+  - `X-API-Key` header name fixed; optional.
+- **Input form fields:**
+  - Required: `file` (UploadFile), `risk_level` (float Form, `0 < x <= 1.0`; daily CVaR95 loss fraction), `max_weight` (float Form, `0 < x <= 1.0`).
+  - Admin-only optional overrides: `min_observations`, `max_assets`, `max_observations`, `max_cells` (ints; bounds below).
+- **Git:** implement on a feature branch (not `master`) after spec approval; commits by configured user; `.env` gitignored; `.env.example` committed; research/spec docs committed by path.
 
 ---
 
-## 4. Approaches considered and chosen
+## 4. Approaches considered (summary)
 
-The risk metric and objective are free choices in the exercise. We evaluated four real alternatives (details, formulas, and benchmarks in the research report):
-
-| Approach | Risk metric | Objective | Pros | Cons | Verdict |
-|---|---|---|---|---|---|
-| **A (chosen)** | Annualized volatility | Max Sharpe under vol cap + weight cap | Uses `risk_level` as hard budget; standard "optimal portfolio"; convex SOCP via Dinkelbach; more diversified than max-return; best OOS Sharpe in our illustrative split | Sharpe ratio needs zero-vol edge handling; estimation error still applies | **Recommended** |
-| B | Annualized volatility | Max expected return under vol cap + weight cap | Simplest convex QP; `risk_level` binds meaningfully; easy to explain | Concentrates in high historical-mean assets; worst OOS Sharpe/risk in split; estimation-error sensitive | Good fallback; not default |
-| C | CVaR at 95% (daily) | Min CVaR or max return under CVaR cap | Coherent; convex LP; captures fat tails | Less intuitive units (daily tail loss vs annualized vol); sample `risk_level=1.0` meaningless; alpha/horizon contract complexity | Documented extension |
-| D | Annualized volatility | Min variance only | Most robust OOS risk; no expected-return estimation | `risk_level` does not change weights (only feasibility); ignores client's risk budget; always same portfolio for given universe/cap | Rejected |
-
-**Decision:** Approach A. `risk_level` is annualized volatility in decimal (sample `1.0` is a loose cap; documented). The objective is constrained max Sharpe with `rf=0`. When the risk cap binds, the Dinkelbach SOCP optimum lies on the risk-budget boundary and coincides with the maximum-return portfolio at that volatility (verified: `risk_level=0.095` matched max-return-at-0.095 to `1.1e-5`; `risk_level=0.05` infeasible; `risk_level=1.0` matched PyPortfolioOpt max-Sharpe). If the cap is non-binding, the result is the tangency portfolio under the weight cap.
-
-**Why not CVaR now:** stronger tail-risk story, but the contract's scalar `risk_level` and intuitive units favor volatility for v1; CVaR can be added later as an explicit metric option (e.g., a query/form parameter with fixed 95% confidence and clear units).
-
-**Open confirmation for the human partner:** approve the risk metric/units and objective (Approach A). If the user prefers B, C, or D, the contract math and tests change before implementation.
+| Approach | Decision | Reason |
+|---|---|---|
+| A (selected): CVaR95 RU + max return/CVaR95 ratio, Dinkelbach LP, SciPy HiGHS | **Selected** | Coherent/tail-aware/convex; no covariance/normal assumption or conditioning; sample 5-10 ms; deterministic; robust OOS behavior (matched max-Sharpe, avoided max-return tail-budget breach). |
+| B: CVaR95 + single-LP max return under cap | Fallback (Fallback A) | Fastest/simplest; concentrates; less robust OOS; used when ratio is degenerate or primary fails. |
+| C: Min CVaR only | Feasibility seed (Fallback B) | Robust but ignores `risk_level` in objective; used as guaranteed feasible fallback. |
+| D: Volatility + max Sharpe (v1) | Superseded | Sample-covariance dependent (condition ~2,269); v1 proposal overfit sample; CVXPY/heavier runtime. |
+| EVaR / robust DRO / CDaR / HRP / Black-Litterman | Out of scope/roadmap | Extra solvers/calibration/inputs not in contract; documented in v3 research. |
 
 ---
 
-## 5. Design decisions
+## 5. Design details
 
 ### 5.1 API contract
 
-**Endpoint:** `POST /optimize-portfolio`
+**`POST /optimize-portfolio`** — `multipart/form-data`.
 
-- Content type: `multipart/form-data`.
-- Form fields (FastAPI `Form`/`UploadFile`):
-  - `file`: required file upload; CSV bytes.
-  - `risk_level`: required float; `0 < risk_level <= 10.0`. Semantics: maximum annualized portfolio volatility, decimal (e.g., `0.15` = 15%, `1.0` = 100%).
-  - `max_weight`: required float; `0 < max_weight <= 1.0`. Semantics: maximum weight of any single asset.
-- Validation errors for form fields/missing fields produce HTTP 422 with normalized structured body (see 5.2).
+Required form parts:
+- `file`: CSV file upload; filename must end `.csv` (case-insensitive); extension/path-separator/control-character validation before processing. Hard upload limit enforced by ASGI middleware/gateway and bounded read.
+- `risk_level`: required float Form; `0 < risk_level <= 1.0`; maximum allowed empirical CVaR95 **daily loss fraction** (e.g., `0.02` = 2% worst-5%-day average loss; `1.0` = 100%, loose). Not annualized.
+- `max_weight`: required float Form; `0 < max_weight <= 1.0`; per-asset cap. Long-only, fully invested (`sum(w)=1`).
 
-**Success response:** HTTP 200, `Content-Type: application/json`:
+Optional form parts (admin feature only):
+- `min_observations`, `max_assets`, `max_observations`, `max_cells`: integer overrides; allowed bounds:
+  - `min_observations`: `HARD_MIN_OBSERVATIONS_FLOOR (2) <= min_observations <= HARD_MAX_OBSERVATIONS (100000)`, and `min_observations <= max_observations` (effective).
+  - `max_assets`: `1 <= max_assets <= HARD_MAX_ASSETS (5000)`.
+  - `max_observations`: `2 <= max_observations <= HARD_MAX_OBSERVATIONS (100000)`.
+  - `max_cells`: `1 <= max_cells <= HARD_MAX_CELLS (10000000)`.
+  - Booleans/non-integers/wrong types -> 422 validation errors. Unknown fields are ignored by FastAPI; document only this allowlist is honored.
+
+Optional header: `X-API-Key` (see 5.4).
+
+**Success response (normal), HTTP 200** — exact body:
 
 ```json
 {
   "optimal_portfolio": {
     "SPY US Equity": 0.15,
-    "FTEC US Equity": 0.0,
     "...": 0.0
   }
 }
 ```
 
-- All tickers from the CSV header appear as keys, in CSV header order, including zero weights.
-- All values are finite JSON numbers (no NaN/Infinity); weights satisfy constraints within `FEASIBILITY_TOL`.
-- No rounding to a fixed number of decimals is applied (rounding could break `sum=1` or `max_weight`); tests compare with tolerance. (A future UI can format.)
-- No extra top-level keys in this endpoint's response.
+- All tickers from the CSV header (in header order) appear; zero weights included; finite JSON floats; no rounding.
+- No extra top-level keys on normal success.
 
-**Other endpoints:**
+**Success response (fallback), HTTP 200** — same body plus a top-level `fallback` object:
 
-- `GET /health` -> `200 {"status": "ok"}` (liveness; no solver dependency).
-- `GET /ready` -> `200 {"status": "ready"}` (readiness).
-- `/docs` and `/openapi.json` from FastAPI (enabled; note in README; can be restricted at the gateway in production).
-
-**Example (must work in acceptance test):**
-
-```bash
-curl -X POST http://<URL>/optimize-portfolio \
-  -H "Content-Type: multipart/form-data" \
-  -F "file=@returns.csv" \
-  -F "risk_level=1.0" \
-  -F "max_weight=0.15"
+```json
+{
+  "optimal_portfolio": {"...": 0.0},
+  "fallback": {
+    "used": true,
+    "reason": "degenerate_cvar_ratio",
+    "objective": "max_return_cvar_cap",
+    "message": "CVaR95 ratio is undefined because the minimum achievable CVaR95 is zero or negative. Returned the maximum expected-return portfolio that satisfies the CVaR95 budget and weight limits.",
+    "achieved_cvar": 0.0,
+    "risk_level": 0.02
+  }
+}
 ```
 
-**Error contract:**
+- `reason` values: `degenerate_cvar_ratio`, `max_iterations`, `solver_error`, `min_cvar_seed`.
+- `objective` values: `cvar_ratio`, `max_return_cvar_cap`, `min_cvar`.
+- Fallback body is present only when `fallback is not None`; normal body must not contain `fallback`.
 
-- Structured domain/validation error body:
-  ```json
-  {"detail": {"code": "infeasible_risk_level", "message": "risk_level 0.05 is below the minimum achievable annualized volatility 0.0949 for max_weight=0.15"}}
-  ```
-- HTTP status mapping:
-  - `422` — form validation, malformed/invalid CSV, insufficient/degenerate data, limits exceeded, infeasible constraints.
-  - `413` — upload exceeds `MAX_UPLOAD_BYTES` (`code: "file_too_large"`).
-  - `500` — unexpected internal failure or solver failure not attributable to input (`code: "internal_error"` or `"solver_failure"`); details only in server logs, never in the response.
-- Error codes (stable strings, pinned in tests):
-  - `validation_error` — missing/invalid form field or type (including FastAPI `RequestValidationError`, normalized via exception handler).
-  - `invalid_csv` — empty file, undecodable/non-CSV structure, wrong row width, blank/duplicate ticker, non-numeric value, partial missing cell.
-  - `non_finite_value` — `NaN`/`Inf`/`-Inf` numeric value.
-  - `insufficient_data` — fewer than 2 return rows or no assets.
-  - `limit_exceeded` — exceeds `MAX_ASSETS` or `MAX_OBSERVATIONS`.
-  - `degenerate_returns` — minimum achievable annualized volatility is zero (`<= ZERO_VOL_EPS`), so the Sharpe ratio is undefined (for example, all assets have constant returns or a riskless combination exists); see 5.3.
-  - `infeasible_max_weight` — `N * max_weight < 1` (with tolerance); message states `max_weight must be at least 1/N = ...`.
-  - `infeasible_risk_level` — `risk_level` below the minimum achievable volatility under the weight bounds; message includes the computed minimum achievable annualized volatility.
-  - `file_too_large` — 413.
-  - `solver_failure` / `internal_error` — 500 (including Dinkelbach non-convergence and final post-check failure).
-- FastAPI-generated `RequestValidationError` must be caught and normalized to the structured `validation_error` shape so clients see one error format. `HTTPException` raised by domain mapping uses the structured shape too.
+**Response headers on every 200** (both normal and fallback):
+- `X-Request-ID`: unique request/trace id (UUID4 hex; generated per request; logged; not used in optimization).
+- `X-Optimization-Objective`: `cvar_ratio` | `max_return_cvar_cap` | `min_cvar`.
+- `X-Optimization-Fallback`: `none` | `degenerate_cvar_ratio` | `max_iterations` | `solver_error` | `min_cvar_seed`.
+- `X-CVaR95-Achieved`: achieved empirical CVaR95 of returned weights, formatted `f"{achieved:.8f}"`.
 
-### 5.2 CSV parsing and validation
+**Error response (all non-2xx):**
 
-Use stdlib `csv` (no pandas). Input is bytes from `UploadFile`:
+```json
+{"detail": {"code": "non_finite_value", "message": "...", "context": {...}}}
+```
 
-1. Read in chunks up to `MAX_UPLOAD_BYTES + 1`; if exceeded, raise `file_too_large` (413). Decode with `utf-8-sig` (accepts BOM); on decode failure raise `invalid_csv`.
-2. Parse with `csv.reader`. Strip whitespace from ticker header cells; ignore an optional blank first cell (date/index header). Tickers = header cells from index 1 onward.
-   - Must have at least 1 ticker; no blank ticker after strip; no duplicate tickers (case-sensitive, as in the file); otherwise `invalid_csv`.
-   - More than `MAX_ASSETS` -> `limit_exceeded`.
-3. Data rows:
-   - Skip rows where every cell after the first is empty/whitespace (handles the sample's 2023-05-15 all-empty row). Also skip completely empty rows.
-   - For any non-empty row: row length must equal `N + 1`; date/index cell (column 0) is not parsed as a date, but must be present as a cell (empty index cell is tolerated); all return cells must be non-empty, parse as finite floats; otherwise `invalid_csv` (non-numeric/empty) or `non_finite_value` (`nan`/`inf`).
-   - Preserve row order (assumed chronological; dates are not used in the math).
-   - More than `MAX_OBSERVATIONS` -> `limit_exceeded`.
-   - Fewer than 2 return rows -> `insufficient_data`.
-4. Return a domain object: `tickers: list[str]` (header order), `returns: np.ndarray` shape `(T, N)`, dtype `float64`.
-5. Sample-compatibility acceptance: parsing `returns.csv` yields `N=12`, `T=501`, first ticker `"SPY US Equity"`, last `"CEMB US Equity"`, no missing rows. CRLF, UTF-8 BOM, surrounding whitespace in tickers/cells, and an all-empty leading row are accepted.
+- `context` is always present (may be `{}`); never contains raw return values or API keys.
+- FastAPI `RequestValidationError` normalized to `code="validation_error"`; include field location + reason only (no `input` echo).
+- Status/code mapping per section 5.3. Timeout is HTTP **504** (`request_timeout`), 5xx as required.
+- Non-CSV/other file types: **415** `unsupported_file_type`; oversized upload: **413** `file_too_large`; invalid auth: **401** `invalid_api_key`; insufficient feature: **403** `admin_key_required`.
 
-Orientation: implement the sample orientation (dates as rows, tickers as columns). Transposed/ticker-rows CSV support is out of scope and documented as unsupported (return `invalid_csv` if it cannot be parsed).
+**Other endpoints:** `GET /health` -> `200 {"status":"ok"}`; `GET /ready` -> `200 {"status":"ready"}`; `/docs` and `/openapi.json` (document header/fields/limits/fallback schema; can be restricted at gateway in production).
 
-### 5.3 Optimization model and algorithm
+**Examples (acceptance):**
 
-**Inputs:** `R` `(T, N)`, `risk_level`, `max_weight`.
+```bash
+# normal sample
+curl -X POST http://<URL>/optimize-portfolio \
+  -H "Content-Type: multipart/form-data" \
+  -F "file=@returns.csv" -F "risk_level=1.0" -F "max_weight=0.15"
 
-**Estimated inputs:**
+# admin override (admin key from .env)
+curl -X POST http://<URL>/optimize-portfolio \
+  -H "X-API-Key: <admin-key>" \
+  -F "file=@small.csv" -F "risk_level=0.02" -F "max_weight=0.15" \
+  -F "min_observations=10" -F "max_assets=100"
+```
 
-- `mu = R.mean(axis=0) * 252`
-- `cov = sample covariance (ddof=1) * 252`; symmetrize `cov = (cov + cov.T) / 2`; for `N=1`, `cov = [[R[:,0].var(ddof=1) * 252]]`.
-- All values must be finite (otherwise `non_finite_value` / `invalid_csv`).
+### 5.2 Polars CSV pipeline (`has_header=True` only)
 
-**Feasibility checks (before optimization):**
+**Header contract (document in README/OpenAPI):**
 
-1. `max_weight * N >= 1 - FEASIBILITY_TOL`; else `infeasible_max_weight` (422) with message `"max_weight must be at least 1/N = {1/N:.6f}"`.
-2. Solve GMV QP: `min w^T cov w` s.t. `sum(w)=1`, `0 <= w <= max_weight`, using CVXPY/CLARABEL.
-   - If status is not `optimal`/`optimal_inaccurate`: `solver_failure` (500), unless clearly input-infeasible (then `infeasible_max_weight`).
-   - Compute `min_vol = sqrt(max(gmv_w^T cov gmv_w, 0))`.
-   - If `min_vol > risk_level + FEASIBILITY_TOL`: `infeasible_risk_level` (422) with message containing `min_vol` rounded to at least 4 decimals.
-   - This GMV solve also supplies the initial feasible point and handles `N=1`.
-3. For `N=1`: if feasible (`max_weight >= 1`, `risk_level >= asset vol`), return `[1.0]` directly (after `risk_level` check). No Dinkelbach needed.
+> The first CSV row is always the header row and is never treated as data (`has_header=True` everywhere). The first header cell labels the date/index column; it may be empty (as in the sample) or any label. Every remaining header cell is an asset ticker. Tickers are trimmed of surrounding whitespace and must be non-empty, unique, and must not end with the reserved Polars de-duplication suffix `_duplicated_<digits>`. Data rows contain an ISO date in the first column and decimal daily returns for every ticker.
 
-**Zero-volatility/degenerate handling:**
+**Implementation (verified in v3 research):**
 
-- Define `ZERO_VOL_EPS = 1e-12`.
-- If `min_vol <= ZERO_VOL_EPS` (all feasible portfolios effectively riskless, e.g., all-zero/constant returns, or a riskless combination satisfies the weight bounds, including a single zero-vol asset), the Sharpe ratio is undefined. Reject with `DomainError(code="degenerate_returns", status_code=422)` and message `"minimum achievable annualized volatility is zero; Sharpe ratio is undefined"`. Do not invent an arbitrary fallback allocation.
-- This check runs after the GMV solve and before Dinkelbach. Because every feasible portfolio has volatility `>= min_vol > ZERO_VOL_EPS`, a Dinkelbach candidate cannot have vol `<= ZERO_VOL_EPS`; if it does due to numerical error, treat it as `solver_failure` (500) rather than returning an unverified portfolio.
+```python
+df = pl.read_csv(
+    raw,                       # bytes read from UploadFile (bounded)
+    has_header=True,           # mandatory; never has_header=False
+    infer_schema=False,        # read all cells as strings; validate explicitly
+    truncate_ragged_lines=False,
+    ignore_errors=False,
+)
+```
 
-**Dinkelbach constrained max-Sharpe algorithm (`rf = 0`):**
+- Catch `pl.exceptions.NoDataError` -> `EmptyFileError`; `ComputeError` -> `CSVValidationError`/`EncodingError` (invalid UTF-8/ragged/malformed); `DuplicateError` -> `DuplicateTickerError`.
+- If `df.width < 2` -> `BlankTickerError` (`blank_ticker`).
+- `raw_tickers = list(df.columns[1:])`; if any matches `_duplicated_\d+$` -> `DuplicateTickerError` (Polars renames exact duplicates before Python sees them; this also catches conflicts). Document reserved suffix.
+- `tickers = [name.strip() for name in raw_tickers]`; blank -> `BlankTickerError`; duplicate after strip -> `DuplicateTickerError`.
+- Check `len(tickers) <= effective.max_assets` -> `LimitExceededError`.
+- Rename columns `["date"] + tickers` (first header label ignored/renamed internally).
+- Strip whitespace from every cell.
+- Drop rows where **all return cells** are null/empty (`pl.all_horizontal([is_null | == "" ...])`). This drops the sample's 2023-05-15 row (date present, returns empty) and any structural blank rows.
+- Check `df.height` against `effective.min_observations` and `effective.max_observations`, and `N * T <= effective.max_cells`; failures -> `InsufficientDataError` / `LimitExceededError`.
+- Completeness: any remaining null/empty cell in any column (including date) -> `IncompleteDataError` with `context={"columns": {col: count}}`; no imputation.
+- Dates: strict ISO `YYYY-MM-DD` via `str.strptime(pl.Date, strict=True)`; invalid -> `InvalidDateError`; duplicates (n_unique != height) -> `InvalidDateError`; sort ascending by date for deterministic scenario order (CVaR itself is order-invariant).
+- Numeric validation per ticker:
+  - cast with `strict=False` to `Float64`; any null -> `InvalidNumericError` with `context={"columns": {ticker: count}}`.
+  - check `is_finite()`; collect violations with `{"ticker", "date", "kind": "NaN"|"Infinity"|"-Infinity"}` (first 10 returned, `total_violations` counts all). Any -> `NonFiniteValueError` with message naming up to 5 locations (e.g., `"NaN/Infinity values are not allowed in returns: NaN at ticker 'B', date '2024-01-01'"`). Never include raw cell strings.
+  - cast final numeric columns to `Float64`.
+- Return `ReturnsData(tickers: list[str], returns: np.ndarray float64 shape (T, N), dates: list[date])`.
+- **Never** use `with_column_names` for validation: v3 probe showed it receives already-renamed headers, and raising inside it panics a Rust thread (`PanicException`).
+- Keep Polars `POLARS_MAX_THREADS` set to container CPU allocation before import; `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`.
+- **Dict writing:** `weights_dict = pl.DataFrame([weights], schema=tickers, orient="row").to_dicts()[0]`; cast values to `float`; verify finite before JSON. Do not use `to_dict(as_series=False)` for the mapping (it is column-oriented).
 
-- Feasible set `F = {w: sum(w)=1, 0 <= w_i <= max_weight, sqrt(w^T cov w) <= risk_level}`; verified non-empty by GMV check.
-- Build a PSD factor `F_mat` such that `cov ≈ F_mat @ F_mat.T` (use `np.linalg.eigh(cov)`, clip negative eigenvalues to 0, `F_mat = eigvecs * sqrt(clipped_eigvals)`; this handles singular/rank-deficient covariance; do not use raw Cholesky which fails on singular matrices).
-- Initialize `k = mu^T w_gmv / sqrt(w_gmv^T cov w_gmv)` (GMV point; if vol <= eps use 0.0).
-- For up to `MAX_ITER = 50`:
-  - Solve SOCP with CVXPY/CLARABEL:
-    `maximize mu^T w - k * ||F_mat^T w||_2`
-    subject to `sum(w) == 1`, `w >= 0`, `w <= max_weight`, `||F_mat^T w||_2 <= risk_level`.
-    Note: `||F_mat^T w||_2 = sqrt(w^T cov w)`; do not use `||F_mat w||_2` unless the factor is symmetric (a verified bug source).
-  - If status not in `("optimal", "optimal_inaccurate")`: `solver_failure` (500); if status is `infeasible`, `infeasible_risk_level` (422) (should be pre-empted by GMV check).
-  - Extract `w_candidate = np.clip(np.asarray(w.value, dtype=float).ravel(), 0.0, None)`; compute `vol = sqrt(max(w_candidate @ cov @ w_candidate, 0.0))`.
-  - If `vol <= ZERO_VOL_EPS`: `solver_failure` (500) (numerical anomaly; pre-checked `min_vol > ZERO_VOL_EPS`).
-  - `k_new = float(mu @ w_candidate / vol)`.
-  - If `abs(k_new - k) <= SHARPE_TOL`: set final weights = `w_candidate`, stop.
-  - `k = k_new`.
-- If max iterations (`MAX_ITER = 50`) are reached without convergence: raise `solver_failure` (500); do not silently return a suboptimal iterate. (On the sample dataset, convergence occurs in well under 10 iterations.)
+**Validation/error precedence (pinned for tests):**
 
-**Post-processing and post-conditions (always applied before response):**
+1. Extension (415) and global upload size (413) before parsing.
+2. Polars read errors -> custom CSV errors.
+3. Header width/ticker validation/max_assets -> custom errors.
+4. Blank-return row drop -> row/limit/min-observations checks.
+5. Completeness -> dates -> numeric -> non-finite.
+6. Feasibility checks (`N*max_weight >= 1`, CVaR min vs `risk_level`).
 
-1. Clamp `w_i < WEIGHT_CLAMP_EPS` to `0.0`; clamp any `w_i > max_weight` only if within `FEASIBILITY_TOL`, else fail.
-2. If `abs(sum(w) - 1) <= FEASIBILITY_TOL`, renormalize `w = w / sum(w)`; else `solver_failure`.
-3. Recompute with NumPy on the original `R`:
-   - `abs(sum(w) - 1) <= FEASIBILITY_TOL`
-   - `all(w >= 0)` and `all(w <= max_weight + FEASIBILITY_TOL)`
-   - `sqrt(w @ cov @ w) <= risk_level + FEASIBILITY_TOL`
-   - all weights finite.
-   If any check fails -> `solver_failure` (500) (never return invalid weights).
-4. Map to `{ticker: float(weight)}` in header order; include zeros.
+### 5.3 Custom error classes and handler
 
-**Why these choices:** convex SOCP with a single solver, deterministic initialization, explicit feasibility diagnostics, and an independent NumPy post-check. The Dinkelbach transformation avoids non-convex fractional objectives; the risk cap is a convex SOC constraint; the weight cap and budget are linear.
+All errors derive from `APIError(Exception)` with `status_code`, `code`, `message`, `context: dict`. One FastAPI handler serializes `{"detail": {"code", "message", "context"}}`; unexpected exceptions -> 500 `internal_error` generic body plus logged stack/request id. Never return/log raw Polars error strings (they include input snippets).
 
-### 5.4 Code structure and responsibilities
+| Class | HTTP | `code` | Notes / context |
+|---|---:|---|---|
+| `UnsupportedFileTypeError` | 415 | `unsupported_file_type` | filename missing/not `.csv`/path/control chars |
+| `UnauthorizedError` | 401 | `invalid_api_key` | provided key doesn't match configured set |
+| `AdminKeyRequiredError` | 403 | `admin_key_required` | override fields without `admin_overrides` feature |
+| `FileTooLargeError` | 413 | `file_too_large` | `{"limit": bytes, "observed": bytes}` |
+| `ValidationAPIError` | 422 | `validation_error` | form field errors; `{"loc": [...], "msg": ...}` sanitized |
+| `EmptyFileError` | 422 | `invalid_csv` | empty bytes (`NoDataError`) |
+| `EncodingError` / `MalformedCSVError` | 422 | `invalid_csv` | invalid UTF-8, ragged extra, malformed |
+| `BlankTickerError` | 422 | `blank_ticker` | no tickers/blank header/blank after strip |
+| `DuplicateTickerError` | 422 | `duplicate_ticker` | exact (suffix/`DuplicateError`), after strip, reserved suffix |
+| `IncompleteDataError` | 422 | `incomplete_data` | `{"columns": {col: count}}` |
+| `InvalidNumericError` | 422 | `invalid_numeric` | `{"columns": {col: count}}` |
+| `NonFiniteValueError` | 422 | `non_finite_value` | message lists locations; `{"violations": [...<=10], "total_violations": n}` |
+| `InvalidDateError` | 422 | `invalid_date` | non-ISO or duplicate dates |
+| `InsufficientDataError` | 422 | `insufficient_data` | `{"rows": actual, "required_min": n}`; header-only -> rows=0 |
+| `LimitExceededError` | 422 | `limit_exceeded` | `{"limit_name", "observed", "allowed"}` |
+| `OverrideValidationError` | 422 | `invalid_override` / `override_limit_exceeded` | field/reason/allowed |
+| `InfeasibleMaxWeightError` | 422 | `infeasible_max_weight` | message states `max_weight >= 1/N` |
+| `InfeasibleRiskLevelError` | 422 | `infeasible_risk_level` | message includes `min_cvar`; context `min_cvar`, `risk_level` |
+| `DegenerateReturnsError` | 422 | `degenerate_returns` | only if configured strict; default uses fallback chain |
+| `RequestTimeoutError` | 504 | `request_timeout` | deadline/HiGHS time limit |
+| `SolverFailureError` | 500 | `solver_failure` | non-timeout solver/post-check failure; generic body, logs details |
+| `InternalError` | 500 | `internal_error` | unexpected; generic body, logs details |
 
-Keep a modular monolith in `solution/`:
+### 5.4 Configuration, `.env`, API keys, and admin overrides
+
+**Startup loading:**
+
+- Call `load_dotenv(dotenv_path=env_file, override=False)` before constructing settings; platform env vars win over `.env`; `ENV_FILE` default `.env`.
+- Build immutable `Settings` dataclass from env with defaults above; validate types/ranges at startup (fail fast).
+- Parse `API_KEYS_JSON` if non-empty: JSON object mapping secret string -> `{"id": str, "role": "user"|"admin", "features": list[str]}`:
+  - Required non-empty `id`, unique across entries; secret non-empty.
+  - `role` in `{"user", "admin"}`; supported features set currently `{"admin_overrides"}`; unknown feature/role -> startup error.
+  - `admin` role must include `admin_overrides`; `user` role must not include `admin_overrides` (POC explicit).
+  - Malformed JSON/invalid schema -> fail fast at startup with clear log (no secrets logged).
+  - Empty/unset `API_KEYS_JSON` -> open POC mode (no auth; header ignored).
+- `.env` is gitignored; commit `.env.example` with placeholders/defaults; `.dockerignore` must **not** exclude `.env` per POC cold-start directive; document image-layer secret risk and prefer runtime env-file/secrets manager in production. `python-dotenv` (~180 KB) chosen over `pydantic-settings` (~8.3 MB).
+
+**Per-request principal resolution:**
+
+```python
+@dataclass(frozen=True)
+class Principal:
+    role: str                 # "anonymous" | "user" | "admin"
+    features: frozenset[str]
+    key_id: str | None        # non-secret id for audit logs
+```
+
+- Header absent -> `Principal("anonymous", frozenset(), None)`, regardless of configured keys.
+- Header present:
+  - If `API_KEYS_JSON` empty/unset -> open POC mode: anonymous; header ignored (do not 401).
+  - If keys configured -> constant-time compare (`secrets.compare_digest`) against configured secrets; match -> Principal with role/features/id; no match -> 401 `invalid_api_key`.
+- Overrides present require `"admin_overrides" in principal.features`; else 403 `admin_key_required` (anonymous/user).
+- Never log/pass the raw key; audit log key_id only.
+
+**Effective settings:**
+
+- Base `Settings` -> apply admin overrides (only if feature) -> validate bounds/consistency -> `EffectiveSettings` frozen dataclass with fields: `min_observations`, `max_assets`, `max_observations`, `max_cells`, `max_upload_bytes`, `request_timeout_s`, `solver_deadline_margin_s`, `cvar_alpha`, `zero_eps`, `feasibility_tol`, `dinkelbach_max_iter`, `dinkelbach_tol`.
+- Admin override bounds:
+  - `min_observations`: `HARD_MIN_OBSERVATIONS_FLOOR (2) <= v <= HARD_MAX_OBSERVATIONS`; `v <= effective.max_observations`.
+  - `max_assets`: `1 <= v <= HARD_MAX_ASSETS`.
+  - `max_observations`: `2 <= v <= HARD_MAX_OBSERVATIONS`.
+  - `max_cells`: `1 <= v <= HARD_MAX_CELLS`.
+  - Also if `min_observations > max_observations` -> `OverrideValidationError` 422.
+- Timeout, alpha, solver settings, and upload bytes cannot be overridden by payload; `MAX_UPLOAD_BYTES` enforced in middleware/gateway/bounded read. Admin override does not disable validation; effective limits are passed unchanged to parser, optimizer, fallback, and error messages.
+- Startup `Settings.from_env()` and `create_app(settings=...)` injection for tests; `EffectiveSettings` resolved per request; no global mutation.
+
+### 5.5 Optimization model, LP, fallback chain, and post-check
+
+**Inputs:** `R` daily returns `(T,N)` float64; `risk_level`; `max_weight`; `EffectiveSettings`; `deadline` (`time.monotonic()` based).
+
+**CVaR convention:** empirical CVaR95 at `alpha = CVAR_ALPHA = 0.05` (tail loss), Rockafellar-Uryasev:
+`CVaR_alpha(w) = min_t [ t + (1/(alpha*T)) * sum_i max(-r_i^T w - t, 0) ]`.
+Daily loss fraction; not annualized. Use this convention in solver, post-check, tests, README.
+
+**LP construction (sparse):**
+
+- Variables `x = [w (N), t (1), u (T)]`, total `nvar = N + T + 1`.
+- Base inequalities `T` rows: `-R w - t - u <= 0` (`A_ub` base `(T, nvar)`).
+- Budget equality `1` row: `ones^T w = 1`.
+- Bounds: `w_i in [0, max_weight]`; `t in (None, None)`; `u_i in (0, None)`.
+- For risk-bounded LPs append row `[0_N, 1, (1/(alpha*T))*ones_T] <= risk_level` (making `A_ub` `(T+1, nvar)`).
+- Objective vectors:
+  - Min CVaR: `c = [0_N, 1, (1/(alpha*T))*ones_T]`; no risk row needed (or inactive; spec uses base matrix without risk row).
+  - Max expected return under CVaR cap: `c = [-mu, 0, 0]`; with risk row.
+  - CVaR-ratio subproblem at `k`: `c = [-mu, k, (k/(alpha*T))*ones_T]`; with risk row.
+  - `mu = R.mean(axis=0)` (daily arithmetic mean; scaling by 252 cancels in ratio and argmax).
+- Build with NumPy + `scipy.sparse.coo_matrix(...).tocsc()`; no dense matrices.
+
+**Solver wrapper:** `solve_lp(c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit_s)` calls:
+`scipy.optimize.linprog(c, A_ub=..., b_ub=..., A_eq=..., b_eq=..., bounds=..., method="highs", options={"presolve": True, "time_limit": time_limit_s})`.
+- Do not pass unknown options (`threads` caused status 4 in research).
+- Status mapping: `0` optimal; `1` time/iteration limit -> `RequestTimeoutError` (504); `2` infeasible -> domain-specific infeasibility/fallback; `3`/`4` -> `SolverFailureError`/fallback trigger; never return unvalidated.
+
+**Optimization sequence (deterministic fallback chain):**
+
+1. **Feasibility precheck:** if `N * max_weight < 1 - FEASIBILITY_TOL` -> `InfeasibleMaxWeightError` (422).
+2. **Min-CVaR LP** (base constraints + budget) -> `(w_min, min_cvar)`. Status 2 -> `InfeasibleMaxWeightError`; status 1 -> 504; status 3/4 -> `SolverFailureError` (500). If `min_cvar > risk_level + FEASIBILITY_TOL` -> `InfeasibleRiskLevelError` (422; context `min_cvar`, `risk_level`, message includes both).
+3. **Max-return LP** under CVaR cap (risk row, `b_ub` risk = `risk_level`) -> `(w_maxret, cvar_maxret)` if status 0; status 1 -> 504; status 2/3/4 after the feasibility prechecks passed -> record fallback-A unavailable (trigger `solver_error`), keep `w_min` (do not return 422 here: feasibility was already established by steps 1-2).
+4. **Degenerate ratio:** if `min_cvar <= CVAR_ZERO_EPS`:
+   - If `w_maxret` available -> trigger `degenerate_cvar_ratio` -> outcome `objective="max_return_cvar_cap"`, `fallback=FallbackInfo("degenerate_cvar_ratio", "max_return_cvar_cap", message)`, weights `w_maxret`, `achieved_cvar=cvar_maxret`.
+   - Else -> trigger `degenerate_cvar_ratio`, but fallback A is unavailable -> return fallback B: outcome `objective="min_cvar"`, `fallback=FallbackInfo("min_cvar_seed", "min_cvar", message)`, weights `w_min`, `achieved_cvar=min_cvar`.
+5. **Dinkelbach ratio (primary, `min_cvar > CVAR_ZERO_EPS`):**
+   - Initial `k`: from `w_maxret` if available (`k = mu@w_maxret / cvar_maxret`); else from `w_min` (`k = mu@w_min / min_cvar`).
+   - Loop up to `DINKELBACH_MAX_ITER = 20`:
+     - Check remaining deadline; if none -> `RequestTimeoutError`.
+     - Solve ratio LP (risk row, objective `c=[-mu, k, k/(alpha*T)*ones_T]`) with `time_limit = remaining`.
+     - Status 1 -> `RequestTimeoutError`; status 2/3/4 -> trigger fallback (see below).
+     - Extract `w_candidate` (clip tiny negatives to 0 if within tolerance), compute `cvar_candidate` via RU formula; if `cvar_candidate <= CVAR_ZERO_EPS` -> fallback trigger (should not happen when min_cvar > eps).
+     - `k_new = mu@w_candidate / cvar_candidate`; if `abs(k_new - k) <= DINKELBACH_TOL` -> converged: outcome `objective="cvar_ratio"`, `fallback=None`, weights `w_candidate`, `achieved_cvar=cvar_candidate`, `iterations=iteration_count`.
+     - Else `k=k_new`, continue.
+   - If max iterations exhausted -> fallback trigger `max_iterations`.
+6. **Fallback trigger handling** (for non-degenerate Dinkelbach failures; trigger is `max_iterations` or `solver_error`):
+   - **Deterministic mapping:** if `w_maxret` is available -> outcome `objective="max_return_cvar_cap"`, weights `w_maxret`, `achieved_cvar=cvar_maxret`, `fallback=FallbackInfo(trigger_reason, "max_return_cvar_cap", message)` (the reason is the trigger that stopped the primary: `degenerate_cvar_ratio`, `max_iterations`, or `solver_error`).
+   - If `w_maxret` is unavailable (max-return LP failed/status 2/3/4) -> outcome `objective="min_cvar"`, weights `w_min`, `achieved_cvar=min_cvar`, `fallback=FallbackInfo("min_cvar_seed", "min_cvar", message)` (the fallback reason is `min_cvar_seed`; the message includes the underlying trigger).
+   - If the chosen candidate fails post-check, try the other fallback candidate (`w_maxret` then `w_min`); if none passes -> `SolverFailureError` (500).
+7. **Deadline policy (always):** `request_start_monotonic` is captured at handler entry (after the multipart upload is received; the platform timeout is set to 60 s to cover upload + processing); `deadline = request_start_monotonic + effective.request_timeout_s`. Before each LP compute `remaining = deadline - now - solver_deadline_margin_s`; if `remaining <= 0` -> `RequestTimeoutError`; pass `time_limit=remaining` to HiGHS. Any status 1 or elapsed deadline -> 504 `request_timeout`. Never return a fallback portfolio after the deadline. Outer route guard uses `asyncio`/`anyio` timeout around the offloaded work as defense in depth.
+8. **Post-check (every returned candidate):**
+   - clamp weights with `abs(w) < WEIGHT_CLAMP_EPS` to `0.0`; clamp values > `max_weight` only if within `FEASIBILITY_TOL`, else fail;
+   - if `abs(sum(w)-1) <= FEASIBILITY_TOL`, renormalize `w /= sum(w)`; else fail;
+   - recompute with NumPy: `abs(sum-1) <= FEASIBILITY_TOL`, `0 <= w <= max_weight + FEASIBILITY_TOL`, finite, and RU `CVaR95(w) <= risk_level + FEASIBILITY_TOL` (independent reference implementation, not raw LP objective);
+   - failure -> try next fallback or `SolverFailureError` (500); never return invalid weights.
+9. **Return types (pinned):**
+
+```python
+@dataclass(frozen=True)
+class FallbackInfo:
+    reason: str          # degenerate_cvar_ratio | max_iterations | solver_error | min_cvar_seed
+    objective: str       # max_return_cvar_cap | min_cvar
+    message: str         # user-facing explanation
+
+@dataclass(frozen=True)
+class OptimizationOutcome:
+    weights: list[float]       # header order, plain finite floats
+    objective: str             # cvar_ratio | max_return_cvar_cap | min_cvar
+    achieved_cvar: float
+    min_cvar: float
+    iterations: int            # Dinkelbach iterations; 0 if skipped/fallback before loop
+    solver_status: int
+    fallback: FallbackInfo | None
+```
+
+- **Exact reason/objective rules (pinned for tests):** `reason` is `degenerate_cvar_ratio`, `max_iterations`, or `solver_error` when returning `w_maxret` (objective `max_return_cvar_cap`); `reason` is `min_cvar_seed` whenever returning `w_min` as fallback B (objective `min_cvar`). `objective` is `cvar_ratio` and `fallback` is `None` only on the converged primary path. `iterations` counts Dinkelbach LP solves (0 if Dinkelbach is skipped).
+- User-facing messages (README/OpenAPI/tests):
+  - `degenerate_cvar_ratio`: `"CVaR95 ratio is undefined because the minimum achievable CVaR95 is zero or negative. Returned the maximum expected-return portfolio that satisfies the CVaR95 budget and weight limits."`
+  - `max_iterations`: `"The CVaR95-ratio optimization reached its iteration limit. Returned the maximum expected-return portfolio that satisfies the CVaR95 budget and weight limits."` (or minimum-CVaR portfolio if `w_maxret` unavailable).
+  - `solver_error`: `"The primary optimization did not complete. Returned a feasible fallback portfolio that satisfies all constraints."`
+  - `min_cvar_seed`: `"The fallback optimization did not complete. Returned the minimum-CVaR portfolio, which satisfies all constraints."`
+
+**Determinism:** fixed solver method/options, fixed matrix/column/date ordering, no randomness; repeated solves verified bit-identical; pin NumPy/SciPy/Polars versions via lockfile/image. LP tie vertices: same input+service version yields same output; tests assert repeated equality.
+
+### 5.6 Code structure and responsibilities
 
 ```
 app/
   __init__.py
-  main.py                  # create_app(settings), FastAPI wiring, exception handlers, health routes
-  config.py                # Settings dataclass + from_env()
-  errors.py                # DomainError(code, message, status_code) and mappings
+  main.py                  # create_app(settings=None): middleware/bounded upload, FastAPI wiring,
+                           # exception handlers, health/ready routes, load_dotenv at startup
+  config.py                # Settings, EffectiveSettings, HardLimits, OverrideFields,
+                           # load_dotenv startup, API_KEYS_JSON parsing + startup validation
+  auth.py                  # Principal, APIKeyEntry, resolve_principal (compare_digest)
+  errors.py                # APIError hierarchy, codes/status/context, exception handlers
   api/
     __init__.py
-    routes.py              # POST /optimize-portfolio (sync def -> threadpool), GET /health, /ready
-    schemas.py             # OptimizePortfolioResponse pydantic model
+    routes.py              # POST /optimize-portfolio (async route, deadline, threadpool offload),
+                           # GET /health, GET /ready; response/header building
+    schemas.py             # Response models (normal/fallback) + error docs
   domain/
     __init__.py
-    csv_parser.py          # parse_returns_csv(raw: bytes, settings) -> ReturnsData(tickers, returns)
-    optimizer.py           # optimize_portfolio(returns, risk_level, max_weight, settings) -> weights
-                           # helpers: compute_mu_cov, solve_gmv, solve_max_sharpe_dinkelbach, post_check
+    csv_parser.py          # parse_returns_csv(raw, effective) -> ReturnsData; Polars strict pipeline
+    optimizer.py           # LP builder, solver wrapper, min-CVaR/max-return/Dinkelbach,
+                           # fallback chain, post-check, OptimizationOutcome/FallbackInfo
+    cvar.py                # reference RU CVaR + constraint/feasibility checks (NumPy)
 tests/
-  conftest.py              # app/test client fixtures, settings override factory, CSV builders
-  fixtures/returns.csv     # copy of the exercise CSV for API/golden tests
+  conftest.py              # app factory fixtures, Settings test injection, CSV builders, TestClient
+  fixtures/returns.csv     # copy of exercise CSV
   domain/test_csv_parser.py
   domain/test_optimizer.py
+  domain/test_cvar.py
   api/test_api.py
+  api/test_auth_overrides.py
 ```
 
-- **`app/main.py`:** `create_app(settings: Settings | None = None) -> FastAPI`; registers routes and exception handlers (`DomainError`, `RequestValidationError`, fallback 500 handler). Route `optimize_portfolio` is a regular `def` (FastAPI runs it in a threadpool; solver is CPU-bound).
-- **`app/config.py`:** frozen dataclass `Settings` with fields: `max_upload_bytes`, `max_assets`, `max_observations`, `trading_days=252`, `solver_max_iter=50`, `sharpe_tol=1e-9`, `feasibility_tol=1e-6`, `weight_clamp_eps=1e-9`; `Settings.from_env()` reads `MAX_UPLOAD_BYTES`, `MAX_ASSETS`, `MAX_OBSERVATIONS` (defaults above). Inject into app factory for tests (e.g., tiny upload limit).
-- **`app/domain/csv_parser.py`:** pure function; no FastAPI imports; raises `DomainError` with codes above; returns dataclass `ReturnsData(tickers: list[str], returns: np.ndarray)`.
-- **`app/domain/optimizer.py`:** pure function on NumPy arrays; no FastAPI imports; raises `DomainError`; returns `np.ndarray` weights in input order. Keep solver calls in small helpers for unit testing. Remove the uv-init placeholder `main.py` (do not ship it alongside `app/`).
-- **`app/errors.py`:** `class DomainError(Exception)` with `code: str`, `message: str`, `status_code: int = 422`.
-- **No DI framework, no repository/service layer, no database.** The app has no global mutable state; settings are read per app instance.
-- **README** at `solution/README.md` (replace placeholder): method explanation and why, formulas and units, CSV format, API/curl/response, error codes, local run/test/lint commands, deployment/live URL, limitations, Pregunta 2 architecture link/summary.
-- **Docker/CI files:** `Dockerfile`, `.dockerignore`, `.github/workflows/ci.yml`, optional `.github/workflows/deploy.yml` (see 5.7).
+- `parse_returns_csv(raw: bytes, settings: EffectiveSettings) -> ReturnsData`
+- `optimize_portfolio(returns: np.ndarray, risk_level: float, max_weight: float, settings: EffectiveSettings, deadline: float) -> OptimizationOutcome`
+- `resolve_principal(api_key: str | None, api_keys: Mapping[str, APIKeyEntry], open_mode: bool) -> Principal`
+- `resolve_effective_settings(base: Settings, principal: Principal, overrides: OverrideFields | None) -> EffectiveSettings`
+- `create_app(settings: Settings | None = None) -> FastAPI` (tests inject small limits/timeouts).
+- No global mutable settings/keys; no database; no DI framework; no placeholder `main.py`.
 
-### 5.5 TDD and testing strategy
+### 5.7 TDD and testing strategy
 
-Follow Superpowers TDD strictly: for every behavior, write one failing test, run it and verify the expected failure, write minimal code to pass, rerun, refactor, commit. Tests use real code and the real CVXPY solver; no mocks of parsing/math/solver. Pure-Python metric helpers in tests (or a small test utility) may independently recompute volatility/return from returned weights.
+Follow Superpowers TDD strictly: write one failing test, run to verify expected failure, write minimal code, rerun, refactor, commit. Real code/real solver; no mocks of parsing/math/solver except a thin injectable solver callable for deterministic error/timeout fallback unit tests (production uses SciPy adapter). Full suite/lint green before task completion.
 
-**Unit tests — CSV parser (`tests/domain/test_csv_parser.py`):**
+**CSV parser tests (`tests/domain/test_csv_parser.py`):**
+- Sample fixture parses to 12 tickers, 501 rows, dates 2023-05-16..2025-05-14; first empty-return row dropped; no `has_header=False` in code.
+- Header compliance: blank first header cell accepted; label first header accepted; `has_header=True` behavior; exact duplicate / 3 duplicate / suffix collision / whitespace duplicate / reserved `_duplicated_0` -> `DuplicateTickerError`; blank ticker / no tickers -> `BlankTickerError`.
+- Whitespace around tickers/cells, BOM, CRLF accepted; dates sorted; unsorted valid dates accepted and sorted.
+- Blank return rows (leading/interior) dropped; header-only -> `InsufficientDataError`; empty bytes -> `EmptyFileError`; garbage text -> `BlankTickerError`; invalid UTF-8 / ragged extra -> `CSVValidationError`/`EncodingError`.
+- Incomplete cells (incl. empty date with returns) -> `IncompleteDataError` context columns; non-numeric -> `InvalidNumericError`; `NaN`, `inf`, `-inf` -> `NonFiniteValueError` with ticker/date/kind, cap on returned violations, total count; bad/duplicate dates -> `InvalidDateError`.
+- Limits: effective `min_observations`, `max_assets`, `max_observations`, `max_cells`; admin overrides change effective parsing behavior; no imputation.
 
-- Valid small CSV with dates rows/tickers columns returns correct tickers and float matrix.
-- Sample-shaped CSV edge cases: unnamed first header cell, all-empty leading row skipped, CRLF, UTF-8 BOM, whitespace around tickers/values.
-- Error cases with exact codes: empty file; header only (no data); non-numeric cell; partial missing cell; `nan`/`inf`/`-inf`; blank ticker; duplicate ticker; wrong row width; no ticker columns; `< 2` return rows; > max assets/observations; upload byte limit.
-- Dates are preserved as optional metadata or ignored; optimization order is file order.
+**CVaR/LP/optimizer tests (`tests/domain/test_cvar.py`, `test_optimizer.py`):**
+- Reference RU CVaR matches hand-computed fractional tail examples; naive tail-mean difference pinned.
+- 2-asset diagonal/synthetic known cases; min CVaR; max-return under cap; binding vs non-binding CVaR cap; Dinkelbach ratio convergence; when cap binds, ratio solution matches max-return-at-cap within tolerance; sample full expected approximations (constraints, achieved CVaR ~1.314%, objective/headers).
+- Feasibility: `N*max_weight < 1` -> `InfeasibleMaxWeightError`; `risk_level` below min CVaR (e.g., sample 0.0125) -> `InfeasibleRiskLevelError` with min_cvar; sample `risk_level=0.015`, `0.02`, `1.0`, `max_weight=0.10` feasible.
+- N=1; duplicate/singular series (CVaR LP doesn't need covariance; works); all-constant/zero returns -> degenerate tail path -> fallback A (or configured error); all-positive tail.
+- Fallback chain unit tests with injected solver callable: degenerate ratio -> max-return fallback; max iterations -> fallback reason; solver error -> max-return then min-CVaR seed; max-return failure -> min-CVaR seed; post-check failure -> next fallback/500; deadline/status 1 -> `RequestTimeoutError` (504).
+- Determinism: repeated optimization identical weights; constraints/post-check on every result; all weights finite; sum/bounds/CVaR tolerances.
+- Admin EffectiveSettings passed into optimizer limits/timeout behavior (e.g., smaller timeout triggers timeout).
 
-**Unit tests — optimizer (`tests/domain/test_optimizer.py`):**
+**API/auth/override tests (`tests/api/test_api.py`, `test_auth_overrides.py`, `TestClient`):**
+- `/health`, `/ready`; OpenAPI includes endpoint/fields.
+- Sample multipart request -> 200; exact body only `optimal_portfolio`; all tickers in order; weights finite, sum≈1, bounds, CVaR<=risk_level; headers `X-Optimization-Objective: cvar_ratio`, `X-Optimization-Fallback: none`, `X-CVaR95-Achieved` formatted; repeat request same weights.
+- Risk/max_weight validation: missing/invalid/0/negative/>1/wrong type -> 422 `validation_error` structured; binding risk levels (0.015, 0.02) and max_weight 0.10 -> constraints hold; infeasible 0.0125 / max_weight 0.05 -> 422 custom codes/messages.
+- CSV errors through API: `.txt`/no suffix/path/control chars -> 415 `unsupported_file_type`; oversized file with injected small `MAX_UPLOAD_BYTES` -> 413 `file_too_large`; NaN/Inf -> 422 `non_finite_value` with message/context; incomplete/duplicate/bad date/nonnumeric/empty -> 422 correct codes; no tracebacks/raw values.
+- Fallback API: degenerate synthetic CSV -> 200 with `fallback` object + headers; injected solver failure (test app/optimizer dependency) -> fallback object/headers; normal body no `fallback` key; timeout (small `REQUEST_TIMEOUT_S` + slow/injected solver or tiny deadline) -> 504 `request_timeout`, body structured.
+- API keys: `.env`/env parsing with `API_KEYS_JSON`: unset -> open mode (header ignored); valid user key -> anonymous/default features; invalid provided key -> 401; admin key -> role admin/feature; overrides from anonymous/user -> 403; overrides admin -> 200 effective settings applied (e.g., `min_observations=10` accepts 5-row data; `max_assets=2` rejects 3 assets; `max_observations`/`max_cells`); out-of-range/consistency violations -> 422 `override_limit_exceeded`/`invalid_override`; bad startup config (malformed JSON, duplicate id, unknown role/feature, admin role missing feature) fails fast; keys never appear in response/logs.
+- `.env`/config: `load_dotenv(override=False)` behavior; `.env` gitignored, `.env.example` present; Docker copy/security documented.
 
-- 2 uncorrelated assets, diagonal covariance, `max_weight=1`, high `risk_level`: analytic tangency weights `w_i ∝ mu_i / cov_ii` (when both positive) — verify weights and Sharpe.
-- Identical assets (same mu/variance, correlation 1): equal weights when `max_weight=0.5`; singular covariance handled by PSD factor; constraints hold.
-- Weight cap binding: 3 assets, `max_weight=0.4`; every weight `<= 0.4 + tol`, sum 1.
-- Risk cap non-binding (`risk_level=1.0`, sample CSV): result matches unconstrained max-Sharpe under weight cap (cross-check with independent SciPy SLSQP implementation of the fractional objective or known analytic case).
-- Risk cap binding (`risk_level=0.095`, sample CSV): vol ≈ 0.095 within tolerance, and result matches max-return-at-0.095 (cross-check via an independent CVXPY max-return model in the test or synthetic case).
-- Infeasible `max_weight=0.05` on 12 assets -> `DomainError(code="infeasible_max_weight")`.
-- Infeasible `risk_level=0.05` on sample -> `DomainError(code="infeasible_risk_level")` with minimum vol in message; `risk_level=0.10` feasible.
-- `N=1`: `max_weight=1.0`, `risk_level >= vol` -> `[1.0]`; `max_weight=0.5` -> `infeasible_max_weight`.
-- Zero-volatility/degenerate returns: all-constant/all-zero returns and a single zero-vol asset -> 422 `degenerate_returns` (minimum achievable volatility is zero; Sharpe undefined).
-- Post-conditions on every returned portfolio in tests: finite, sum=1 within 1e-6, `0 <= w <= max_weight + 1e-6`, `vol <= risk_level + 1e-6`; recomputed with pure-Python reference functions (`portfolio_vol` etc.) agrees with NumPy within 1e-9.
-- Determinism: same inputs twice -> arrays equal (`np.array_equal` or allclose with 0 tolerance/tight).
-- Validation guards in optimizer: non-finite mu/cov, non-positive risk_level/max_weight (if called directly), malformed shapes -> `DomainError`/`ValueError` as pinned by implementation.
+**Verification commands:** `uv run ruff check .`, `uv run pyflakes app tests`, `uv run pytest` (clean output; httpx2 chosen so TestClient has no deprecation warning).
 
-**Integration tests — API (`tests/api/test_api.py`, `TestClient`):**
+### 5.8 README requirements
 
-- `GET /health`, `GET /ready` -> 200 and expected JSON.
-- Sample `returns.csv` + `risk_level=1.0`, `max_weight=0.15` -> 200; `optimal_portfolio` has exactly the 12 tickers in order; all values finite; constraints hold; repeated request gives same JSON.
-- Binding caps: `risk_level=0.15`, `risk_level=0.10`, `max_weight=0.10` -> 200 and constraints hold; `risk_level=0.095` -> 200 vol≈0.095.
-- Infeasible: `max_weight=0.05` -> 422 `infeasible_max_weight`; `risk_level=0.05` -> 422 `infeasible_risk_level`.
-- Missing `file`/`risk_level`/`max_weight` -> 422 `validation_error`; invalid form values (`risk_level=0`, negative, >10, non-numeric; `max_weight=0`, negative, >1, non-numeric) -> 422 `validation_error`.
-- Malformed uploads: empty file, garbage text, non-numeric, NaN/Inf, partial missing, duplicate ticker, insufficient rows -> 422 with correct structured code; response never contains Python tracebacks.
-- Oversized file: app instance with `max_upload_bytes` small -> 413 `file_too_large`.
-- `max_weight` cap and `risk_level` behavior verified through the HTTP response (not just domain tests).
-- BOM/CRLF/whitespace/leading-empty-row sample variant -> 200.
-- OpenAPI includes `/optimize-portfolio` (optional smoke test).
+- Method: empirical CVaR95 (RU formula, alpha=0.05, daily loss fraction), max return/CVaR95 ratio via Dinkelbach LP, SciPy HiGHS; why chosen, assumptions/limitations (historical estimate not future guarantee; mean estimate noise; no shorting/costs).
+- Header contract (`has_header=True`, first cell date/index, remaining cells tickers, reserved `_duplicated_<digits>` suffix), CSV format, ISO dates, blank-row rule, no imputation, limits/defaults/hard ceilings.
+- API contract, curl examples (normal, admin override, API key), response normal/fallback schemas, headers, error codes/messages, fallback semantics, timeout 45 s/504.
+- API keys: `.env`/`API_KEYS_JSON` format, roles/features, optional header policy, open POC mode, admin override allowlist/bounds, `.env.example`, security warning about image-baked `.env` vs runtime secrets, rotation.
+- Local dev: `uv sync`, `uv run uvicorn app.main:app --reload`, tests/lint commands.
+- Deployment/live URL/instructions (Cloud Run primary, Fly.io fallback), platform timeout 60 s (>45 s app deadline), thread env vars.
+- Limitations/future work (robust CVaR/DRO, EVaR, CDaR, robust mean, benchmark inputs) and Pregunta 2 architecture summary.
 
-**Verification commands (must be green before completion):**
+### 5.9 Deployment, CI/CD, and production architecture
 
-```bash
-uv run ruff check .
-uv run pyflakes app tests
-uv run pytest
-```
-
-**Performance:** no flaky timing assertions in the test suite; optionally record a local benchmark in README (sample solve is milliseconds warm; cold start dominated by imports).
-
-### 5.6 README and documentation requirements
-
-`solution/README.md` must include:
-
-- Project summary and live service URL (once deployed).
-- Chosen model: risk metric = annualized volatility (decimal units), objective = max Sharpe under risk budget and `max_weight` cap, long-only fully invested; formulas for `mu`, `cov`, volatility, Sharpe, constraints; `rf=0`; `TRADING_DAYS=252`; solver CVXPY/CLARABEL + Dinkelbach.
-- Why this model vs alternatives (short version of research report section 4).
-- CSV format and assumptions (dates rows, tickers columns, decimal returns, all-empty rows skipped, unordered dates not checked).
-- API contract, curl example, success response, error codes, limits.
-- Local development: `uv sync`, `uv run uvicorn app.main:app --reload`, `uv run pytest`, `uv run ruff check .`, `uv run pyflakes app tests`.
-- Limitations: historical estimate not a forecast; single-period, no transaction costs/taxes/shorting; estimation error; CVaR/Black-Litterman/robust methods as future work.
-- Deployment instructions and URL (Cloud Run primary; Fly.io fallback).
-- Brief Pregunta 2 production architecture summary (or link to a separate doc if added later).
-
-### 5.7 Deployment and production architecture
-
-**Docker image:**
-
-- Multi-stage or slim base using Python 3.14 (`python:3.14-slim` or official uv Python image), pinned; copy `pyproject.toml` + `uv.lock`; `uv sync --frozen --no-dev` (runtime deps only); copy `app/`; run as non-root user; set `PYTHONDONTWRITEBYTECODE=1`, `PYTHONUNBUFFERED=1`, `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`; expose 8000; CMD `uvicorn app.main:app --host 0.0.0.0 --port 8000` from the venv.
-- `.dockerignore`: `.venv`, `.git`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `tests`? (tests can be excluded from runtime image or kept; keep image small), docs, local caches.
-- Healthcheck using `/health` (platform-level probe; Dockerfile HEALTHCHECK optional).
-- Test image build and container locally (`docker build`, `docker run -p 8000:8000`, curl sample) before deploy.
-
-**Primary deployment target: Google Cloud Run** (managed containers, HTTPS, scale-to-zero, IAM, Cloud Logging/Monitoring, simple autoscaling; good fit for a stateless single endpoint). Document exact commands in README:
-
-- Enable Artifact Registry/Cloud Run APIs; create repo; build/push image (Cloud Build or GitHub Actions); `gcloud run deploy portfolio-optimizer --image ... --region ... --allow-unauthenticated --port 8000 --memory 1Gi --cpu 1 --min-instances 0 --max-instances N --timeout 30s --set-env-vars MAX_UPLOAD_BYTES=...,MAX_ASSETS=...,MAX_OBSERVATIONS=...`.
-- Configure Cloud Run request timeout/concurrency; start with 1 vCPU/1 GiB, measure memory/latency, tune; scale-to-zero acceptable for demo; min-instances >=1 for production latency.
-- Fallback for the exercise URL if GCP credentials are unavailable: **Fly.io** (`fly launch` with Dockerfile, `fly deploy`, public HTTPS URL) or Render/Railway; document whichever is used and put URL in README. If actual deployment credentials are unavailable at implementation time, deliver a verified local Docker build plus exact deploy commands and flag the missing credential as the only blocker; still target a public URL.
-
-**CI/CD (GitHub Actions):**
-
-- `ci.yml` on push/PR: checkout; install uv; Python 3.14; `uv sync --frozen`; `uv run ruff check .`; `uv run pyflakes app tests`; `uv run pytest`; optional `docker build` smoke.
-- `deploy.yml` on `master` (after CI): authenticate to GCP via Workload Identity Federation (OIDC, no long-lived keys), build/push to Artifact Registry, `gcloud run deploy`, then smoke test `/health` and a sample `POST /optimize-portfolio` (using `tests/fixtures/returns.csv` or a small fixture) asserting 200 and constraints. Branch protection requires CI checks.
-- If deploying to Fly.io instead, use `superfly/flyctl-actions` with a `FLY_API_TOKEN` secret; document setup.
-
-**Production architecture (Pregunta 2 summary):**
-
-- **Edge:** HTTPS/TLS terminated by platform; WAF/rate limiting (Cloud Armor/API Gateway/Cloudflare); API auth (API key/OAuth/JWT) for real clients; request size limits; CORS disabled by default.
-- **API layer:** stateless FastAPI/Uvicorn containers behind managed load balancer; autoscaling by CPU/concurrency; rolling/revision traffic splitting; readiness/liveness probes; timeouts; one CPU-bound solver per request off the event loop (threadpool/multiple workers).
-- **Compute:** small CPU instances; CVXPY/NumPy in-process. For large universes/batch rebalancing, offload to a queue + worker pool (Cloud Tasks/PubSub/SQS) — not needed for synchronous 12-asset calls.
-- **Data:** no database/persistence for v1; client returns processed in memory and not logged. If audit/analytics are required later, store metadata/results asynchronously in encrypted object storage/warehouse with retention policy.
-- **Observability:** structured JSON logs with request id, endpoint, status, asset/observation counts, solver status, duration, error code (no raw returns); metrics: request count, latency p50/p95/p99, 4xx/5xx, solver duration, infeasible rate, payload size; alerts on 5xx rate/latency/availability; optional OpenTelemetry tracing; cloud-native dashboards.
-- **Security:** non-root container, pinned lockfile, dependency/image vulnerability scanning in CI, no stack traces to clients, strict input parsing and limits, no secrets in repo; platform IAM for deploy.
-- **SLOs (proposal to measure):** 99.9% availability; p95 warm latency < 2 s for a 12-asset/501-row request; timeout 30 s; error budget excludes 4xx client errors. Tune after load testing.
-- **IaC/ops:** Terraform (or gcloud scripts) for Artifact Registry, Cloud Run service, IAM, monitoring; rollback via Cloud Run revisions; cost controls max instances; scale-to-zero for demo.
-
-### 5.8 What is left to the builder / plan
-
-The implementation plan (created with `superpowers:writing-plans` after this spec is approved) will specify exact task order, file names, function signatures, test code, and commit boundaries. The spec leaves to the plan/builder:
-
-- Exact internal helper names/signatures beyond the module boundaries above, and exact test function names.
-- Exact CI YAML and Terraform/Cloud Run scripts; choice of deployment provider based on credentials (Cloud Run primary, Fly.io fallback).
-- How to copy the research report into `solution/docs/research/` for the deliverable repo.
-- Minor style choices consistent with `pyproject.toml` (ruff/pyflakes/pytest); delete/replace the uv-init placeholder `main.py` and README placeholder; add `pythonpath = ["."]` to pytest options.
-
-**Planned execution flow after approval:**
-
-1. Invoke `superpowers:writing-plans` to write `docs/superpowers/plans/2026-12-25-portfolio-optimization-service.md` with bite-sized TDD tasks (parser -> optimizer -> API -> README -> Docker/CI/deploy).
-2. Execute on a feature branch in `solution/` using Superpowers TDD/executing-plans (no product code before failing tests; commit per task; run full suite/lint).
-3. Add dependencies via `uv add` (`python-multipart`, `numpy`, `cvxpy`), update `uv.lock`.
-4. Build/test Docker image, deploy to public URL, verify sample curl, update README.
-5. Final verification: `ruff check`, `pyflakes`, `pytest`, live smoke test, README accuracy, git status clean.
+- **Docker:** Python 3.14 slim multi-stage; copy `pyproject.toml`, `uv.lock`; `uv sync --frozen --no-dev`; copy `app/`; copy `.env` into final runtime stage per POC cold-start directive (`.env` gitignored, NOT `.dockerignore`; document image-layer secret risk; prefer runtime env-file/secrets manager; permissions 600; non-root). Env: threads=1 (`OMP/OPENBLAS/MKL`), `POLARS_MAX_THREADS` set to CPU allocation, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONUNBUFFERED=1`; port 8000; healthcheck `/health`.
+- **Cloud Run primary:** platform timeout 60 s (>45 s app deadline); memory 512 MiB-1 GiB, CPU 1-2; env vars/limits; Artifact Registry; `allow-unauthenticated` for POC; gateway/Cloud Armor rate limiting optional. **Fly.io fallback** for exercise URL.
+- **CI/CD:** GitHub Actions: `uv sync --frozen`; `uv run ruff check .`; `uv run pyflakes app tests`; `uv run pytest`; Docker build; deploy workflow with OIDC/Workload Identity Federation (no long-lived keys), smoke test `/health` + sample upload + constraints; branch protection. `.env`/secrets not in CI logs.
+- **Observability:** structured JSON logs (request id, status, N/T, effective limits, objective/fallback, iterations, solver status, duration, error code; never raw returns/tickers? tickers maybe avoid; never keys); metrics: request count, latency p50/p95/p99, 4xx/5xx/504, solver duration, fallback counts by reason, infeasible rate, upload size; alerts on 5xx/timeout; optional tracing.
+- **Security:** extension/content validation, hard upload limit middleware/gateway, no eval/exec/pickle/shell/path writes, safe error mapping, constant-time API keys, no secrets logged, non-root container, locked deps + OSV/image scans, CORS off by default, HTTPS at platform, no persistence.
+- **SLOs (proposal):** 99.9% availability; p95 warm latency < 2 s for sample; 45 s hard processing deadline -> 504; tune after load test.
+- **Pregunta 2 mapping:** edge WAF/rate limit/auth; stateless API replicas; no DB; async audit storage optional; CI/CD/IaC; observability; scale-to-zero demo / min instances production.
 
 ---
 
-## 6. Open confirmation items (for the human partner)
+## 6. What is left to the builder / plan
 
-These are decisions that materially change what gets built; they are proposed with a recommendation and are pending the approval that gates the plan:
+The implementation plan (`superpowers:writing-plans` after this spec is approved) will pin exact task order, file/function names, test code, and commits. The spec leaves to the plan:
 
-1. **Risk metric and units:** annualized portfolio volatility, decimal (`0.15` = 15%, `1.0` = 100%). Confirm, or switch to CVaR95 daily loss (Approach C) or another metric.
-2. **Objective:** maximum Sharpe ratio (`rf=0`) subject to `vol <= risk_level` and `w_i <= max_weight`, long-only fully invested. Confirm, or choose max return under risk cap (B) or min variance (D).
-3. **Production deployment target:** Cloud Run primary / Fly.io fallback (subject to available credentials). Confirm or specify another platform (AWS ECS Fargate, etc.).
+- Exact helper decomposition inside `app/domain/optimizer.py` / `cvar.py`; exact test function names.
+- `httpx2` addition/version for warning-free TestClient (verify first task).
+- CI YAML and deploy scripts (Cloud Run/Fly).
+- Concrete `.env.example` placeholder values; Dockerfile copy details (`.env` present).
+- Minor style consistent with ruff/pyflakes/pytest.
 
-Everything else above is a designer/builder call recorded so the plan can be written without further questions.
+**After approval:** invoke `superpowers:writing-plans` -> write `docs/superpowers/plans/...` -> implement on a feature branch with TDD, run verification gates, build/test Docker image, deploy public URL, smoke test, README completion.
 
 ---
 
-## 7. Traceability to research report
+## 7. Traceability
 
-- Dataset facts, formulas, metric comparison, library versions/API gotchas, benchmarks, and backtest: `docs/research/20261225-portfolio-optimization-techniques.md` sections 1-4.
-- Service/API/deployment research: research report section 5.
-- Superpowers workflow: brainstorming -> this spec -> (after approval) writing-plans -> TDD execution -> verification-before-completion -> deployment.
+- Decisions/experiments: `docs/research/20261225-portfolio-optimization-techniques-v3.md` (authoritative), v2 (CVaR LP, Polars benchmarks, package footprint), v1 (metric background/references).
+- Superpowers workflow: brainstorming/spec (this document) -> writing-plans -> TDD execution -> verification-before-completion -> deploy.
+- All open decisions from v3 §7 are confirmed and incorporated in section 3.1; no unresolved product choices remain for the plan.

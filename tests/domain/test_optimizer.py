@@ -165,3 +165,94 @@ def test_optimizer_is_deterministic():
     out2 = optimize_portfolio(returns, 1.0, 0.15, settings, time.monotonic() + 10)
     assert out1.weights == out2.weights
     assert out1.achieved_cvar == out2.achieved_cvar
+
+
+from dataclasses import replace
+
+from app.domain.optimizer import LPResult, solve_lp
+
+
+def test_degenerate_non_negative_returns_fall_back_to_max_return():
+    returns = np.tile([0.01, 0.02, 0.005], (60, 1))
+    settings = EffectiveSettings()
+    out = optimize_portfolio(
+        returns, risk_level=0.02, max_weight=0.4,
+        settings=settings, deadline=time.monotonic() + 10,
+    )
+    assert out.fallback is not None
+    assert out.fallback.reason == "degenerate_cvar_ratio"
+    assert out.fallback.objective == "max_return_cvar_cap"
+    assert out.objective == "max_return_cvar_cap"
+    assert out.min_cvar <= settings.zero_eps
+    w = np.asarray(out.weights)
+    assert w.sum() == pytest.approx(1.0, abs=1e-6)
+    assert np.all(w <= 0.4 + 1e-6)
+    np.testing.assert_allclose(w, [0.4, 0.4, 0.2], atol=1e-6)
+
+
+def test_max_iterations_falls_back_to_max_return():
+    returns = sample_returns()
+    settings = replace(EffectiveSettings(), dinkelbach_max_iter=1)
+    out = optimize_portfolio(returns, 1.0, 0.15, settings, time.monotonic() + 10)
+    assert out.fallback is not None
+    assert out.fallback.reason == "max_iterations"
+    assert out.fallback.objective == "max_return_cvar_cap"
+    assert out.objective == "max_return_cvar_cap"
+    assert out.iterations == 1
+    w_max, cvar_max = solve_max_return(
+        returns, risk_level=1.0, max_weight=0.15,
+        settings=EffectiveSettings(), deadline=time.monotonic() + 10,
+    )
+    np.testing.assert_allclose(out.weights, w_max, atol=1e-5)
+    assert out.achieved_cvar == pytest.approx(cvar_max, abs=1e-6)
+
+
+def test_dinkelbach_solver_error_falls_back_to_max_return():
+    returns = sample_returns()
+    settings = EffectiveSettings()
+    calls = {"n": 0}
+
+    def fail_third(c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit_s):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            return LPResult(status=4, x=None, message="injected solver error")
+        return solve_lp(c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit_s)
+
+    out = optimize_portfolio(
+        returns, 1.0, 0.15, settings, time.monotonic() + 10, solver=fail_third
+    )
+    assert out.fallback is not None
+    assert out.fallback.reason == "solver_error"
+    assert out.fallback.objective == "max_return_cvar_cap"
+    assert out.objective == "max_return_cvar_cap"
+    w_max, cvar_max = solve_max_return(
+        returns, risk_level=1.0, max_weight=0.15,
+        settings=settings, deadline=time.monotonic() + 10,
+    )
+    np.testing.assert_allclose(out.weights, w_max, atol=1e-5)
+    assert out.achieved_cvar == pytest.approx(cvar_max, abs=1e-6)
+
+
+def test_max_return_failure_falls_back_to_min_cvar_seed():
+    returns = sample_returns()
+    settings = EffectiveSettings()
+    calls = {"n": 0}
+
+    def fail_after_min(c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit_s):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return solve_lp(c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit_s)
+        return LPResult(status=4, x=None, message="injected solver error")
+
+    out = optimize_portfolio(
+        returns, 1.0, 0.15, settings, time.monotonic() + 10, solver=fail_after_min
+    )
+    assert out.fallback is not None
+    assert out.fallback.reason == "min_cvar_seed"
+    assert out.fallback.objective == "min_cvar"
+    assert out.objective == "min_cvar"
+    w_min, min_cvar = solve_min_cvar(
+        returns, max_weight=0.15, settings=settings, deadline=time.monotonic() + 10
+    )
+    np.testing.assert_allclose(out.weights, w_min, atol=1e-6)
+    assert out.achieved_cvar == pytest.approx(min_cvar, abs=1e-6)

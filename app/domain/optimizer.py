@@ -215,6 +215,52 @@ class OptimizationOutcome:
     fallback: FallbackInfo | None
 
 
+DEGENERATE_MESSAGE = (
+    "CVaR95 ratio is undefined because the minimum achievable CVaR95 is zero or negative. "
+    "Returned the maximum expected-return portfolio that satisfies the CVaR95 budget and weight limits."
+)
+MAX_ITER_MESSAGE = (
+    "The CVaR95-ratio optimization reached its iteration limit. "
+    "Returned the maximum expected-return portfolio that satisfies the CVaR95 budget and weight limits."
+)
+SOLVER_ERROR_MESSAGE = (
+    "The primary optimization did not complete. "
+    "Returned a feasible fallback portfolio that satisfies all constraints."
+)
+MIN_CVAR_SEED_MESSAGE = (
+    "The fallback optimization did not complete. "
+    "Returned the minimum-CVaR portfolio, which satisfies all constraints."
+)
+
+
+def _trigger_message(trigger: str) -> str:
+    if trigger == "degenerate_cvar_ratio":
+        return DEGENERATE_MESSAGE
+    if trigger == "max_iterations":
+        return MAX_ITER_MESSAGE
+    return SOLVER_ERROR_MESSAGE
+
+
+def _postcheck_or_none(
+    returns: np.ndarray,
+    weights: np.ndarray,
+    risk_level: float,
+    max_weight: float,
+    settings: EffectiveSettings,
+) -> tuple[np.ndarray, float] | None:
+    try:
+        return post_check_weights(
+            returns,
+            weights,
+            risk_level,
+            max_weight,
+            alpha=settings.cvar_alpha,
+            tol=settings.feasibility_tol,
+        )
+    except SolverFailureError:
+        return None
+
+
 def optimize_portfolio(
     returns: np.ndarray,
     risk_level: float,
@@ -239,17 +285,56 @@ def optimize_portfolio(
             f"for max_weight={max_weight}",
             context={"min_cvar": float(min_cvar), "risk_level": float(risk_level)},
         )
-    if min_cvar <= settings.zero_eps:
-        raise DegenerateReturnsError("minimum achievable CVaR95 is zero or negative")
 
-    w_max, cvar_max = solve_max_return(
-        r, risk_level, max_weight, settings, deadline, solver=solver
-    )
+    w_max: np.ndarray | None = None
+    cvar_max: float | None = None
+    try:
+        w_max, cvar_max = solve_max_return(
+            r, risk_level, max_weight, settings, deadline, solver=solver
+        )
+    except RequestTimeoutError:
+        raise
+    except (SolverFailureError, InfeasibleRiskLevelError):
+        w_max = None
+        cvar_max = None
+
+    if min_cvar <= settings.zero_eps:
+        if w_max is not None:
+            checked = _postcheck_or_none(r, w_max, risk_level, max_weight, settings)
+            if checked is not None:
+                weights, cvar = checked
+                return OptimizationOutcome(
+                    weights=[float(x) for x in weights],
+                    objective="max_return_cvar_cap",
+                    achieved_cvar=float(cvar),
+                    min_cvar=float(min_cvar),
+                    iterations=0,
+                    solver_status=0,
+                    fallback=FallbackInfo(
+                        "degenerate_cvar_ratio", "max_return_cvar_cap", DEGENERATE_MESSAGE
+                    ),
+                )
+        checked = _postcheck_or_none(r, w_min, risk_level, max_weight, settings)
+        if checked is None:
+            raise SolverFailureError("Fallback min-CVaR candidate failed post-check")
+        weights, cvar = checked
+        return OptimizationOutcome(
+            weights=[float(x) for x in weights],
+            objective="min_cvar",
+            achieved_cvar=float(cvar),
+            min_cvar=float(min_cvar),
+            iterations=0,
+            solver_status=0,
+            fallback=FallbackInfo("min_cvar_seed", "min_cvar", MIN_CVAR_SEED_MESSAGE),
+        )
+
     mu = r.mean(axis=0)
-    if cvar_max > settings.zero_eps:
+    if w_max is not None and cvar_max is not None and cvar_max > settings.zero_eps:
         k = float(mu @ w_max / cvar_max)
-    else:
+    elif min_cvar > settings.zero_eps:
         k = float(mu @ w_min / min_cvar)
+    else:
+        k = 0.0
 
     alpha = settings.cvar_alpha
     a_ub_base, a_eq = build_cvar_lp(r, alpha)
@@ -260,36 +345,71 @@ def optimize_portfolio(
     b_ub[n_obs] = float(risk_level)
     b_eq = np.array([1.0])
 
+    trigger: str | None = None
+    iterations_done = 0
+    last_status = 0
     for iteration in range(1, settings.dinkelbach_max_iter + 1):
         c = np.concatenate([-mu, [k], np.full(n_obs, k / (alpha * n_obs))])
         result = _run_lp(c, a_ub, b_ub, a_eq, b_eq, bounds, deadline, settings, solver)
+        iterations_done = iteration
+        last_status = result.status
         if result.status == 1:
             raise RequestTimeoutError("Request exceeded the 45-second processing limit")
         if result.status != 0 or result.x is None or result.x.size != nvar:
-            raise SolverFailureError(f"CVaR-ratio LP failed: {result.message}")
+            trigger = "solver_error"
+            break
         candidate = np.clip(result.x[:n_assets], 0.0, None)
         cvar_candidate = empirical_cvar(r, candidate, alpha)
         if cvar_candidate <= settings.zero_eps:
-            raise SolverFailureError("CVaR-ratio LP produced a zero-CVaR portfolio")
+            trigger = "solver_error"
+            break
         k_new = float(mu @ candidate / cvar_candidate)
         if abs(k_new - k) <= settings.dinkelbach_tol:
-            weights, cvar = post_check_weights(
-                r,
-                candidate,
-                risk_level,
-                max_weight,
-                alpha=alpha,
-                tol=settings.feasibility_tol,
-            )
+            checked = _postcheck_or_none(r, candidate, risk_level, max_weight, settings)
+            if checked is not None:
+                weights, cvar = checked
+                return OptimizationOutcome(
+                    weights=[float(x) for x in weights],
+                    objective="cvar_ratio",
+                    achieved_cvar=float(cvar),
+                    min_cvar=float(min_cvar),
+                    iterations=iteration,
+                    solver_status=0,
+                    fallback=None,
+                )
+            trigger = "solver_error"
+            break
+        k = k_new
+    else:
+        trigger = "max_iterations"
+
+    trigger = trigger or "solver_error"
+    if w_max is not None:
+        checked = _postcheck_or_none(r, w_max, risk_level, max_weight, settings)
+        if checked is not None:
+            weights, cvar = checked
             return OptimizationOutcome(
                 weights=[float(x) for x in weights],
-                objective="cvar_ratio",
+                objective="max_return_cvar_cap",
                 achieved_cvar=float(cvar),
                 min_cvar=float(min_cvar),
-                iterations=iteration,
-                solver_status=0,
-                fallback=None,
+                iterations=iterations_done,
+                solver_status=last_status,
+                fallback=FallbackInfo(
+                    trigger, "max_return_cvar_cap", _trigger_message(trigger)
+                ),
             )
-        k = k_new
 
-    raise SolverFailureError("Dinkelbach iteration limit reached")
+    checked = _postcheck_or_none(r, w_min, risk_level, max_weight, settings)
+    if checked is None:
+        raise SolverFailureError("All fallback candidates failed post-check")
+    weights, cvar = checked
+    return OptimizationOutcome(
+        weights=[float(x) for x in weights],
+        objective="min_cvar",
+        achieved_cvar=float(cvar),
+        min_cvar=float(min_cvar),
+        iterations=iterations_done,
+        solver_status=last_status,
+        fallback=FallbackInfo("min_cvar_seed", "min_cvar", MIN_CVAR_SEED_MESSAGE),
+    )

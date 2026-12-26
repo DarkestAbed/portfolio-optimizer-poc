@@ -9,7 +9,7 @@ from app.config import Settings
 from app.errors import SolverFailureError
 from app.idempotency import IdempotencyStore
 from app.limits import ActiveWorkTracker, ConcurrencyLimiter
-from app.main import create_app
+from app.main import SECURITY_HEADERS, create_app
 
 
 def post(client, raw, risk="1.0", max_weight="0.15", path="/v1/optimize-portfolio", headers=None):
@@ -35,6 +35,22 @@ def test_v1_and_legacy_routes_and_security_headers(fast_client, sample_csv_bytes
         assert resp.headers["X-RateLimit-Limit"]
         assert resp.headers["X-Quota-Limit"]
         assert resp.headers["X-Request-ID"]
+
+
+def test_docs_pages_get_relaxed_csp_while_api_stays_strict(fast_client):
+    for path in ("/docs", "/redoc"):
+        resp = fast_client.get(path)
+        assert resp.status_code == 200
+        csp = resp.headers["Content-Security-Policy"]
+        assert "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net" in csp
+        assert "connect-src 'self'" in csp
+        assert "frame-ancestors 'none'" in csp
+        assert resp.headers["X-Frame-Options"] == "DENY"
+    strict_csp = SECURITY_HEADERS["Content-Security-Policy"]
+    for path in ("/health", "/openapi.json"):
+        resp = fast_client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers["Content-Security-Policy"] == strict_csp
 
 
 def test_security_headers_present_on_error(fast_client, sample_csv_bytes):

@@ -124,6 +124,16 @@ curl -fsS -X POST http://127.0.0.1:8000/optimize-portfolio \
   -F "file=@../returns.csv" -F "risk_level=1.0" -F "max_weight=0.15"
 ```
 
+## Automated smoke harness
+
+An external Bash harness lives in `tests/automated/`: it builds the image, provisions Docker Compose, runs functional/adversarial/stress/cyber checks, validates the results dataset, saves logs, and reports pass/fail/warn/skip. See `tests/automated/README.md`.
+
+```bash
+bash tests/automated/harness.sh          # build + compose + full checks + teardown
+bash tests/automated/harness.sh --keep   # keep stack for post-mortem
+bash tests/automated/postmortem.sh       # inspect latest run
+```
+
 ## Deployment (Fly.io)
 
 Deployment target is **Fly.io** (`fly.toml` included). Live public deployment is pending Fly.io account/CLI setup.

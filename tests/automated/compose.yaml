@@ -1,0 +1,13 @@
+services:
+  api:
+    image: ${HARNESS_IMAGE:-portfolio-optimizer:harness}
+    ports:
+      - "${HARNESS_PORT:-18080}:8000"
+    environment:
+      POLARS_MAX_THREADS: "2"
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 1s
+      timeout: 2s
+      retries: 30

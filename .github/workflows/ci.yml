@@ -16,6 +16,7 @@ jobs:
       - run: uv run ruff check .
       - run: uv run pyflakes app tests
       - run: uv run pytest
+      - run: bash -n tests/automated/harness.sh tests/automated/postmortem.sh
       - name: Build container image
         run: |
           cp .env.example .env

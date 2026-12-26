@@ -1,3 +1,4 @@
+# Version control / tooling
 .git
 .gitignore
 .venv
@@ -6,6 +7,12 @@
 .ruff_cache
 __pycache__
 *.pyc
+
+# Tests, automated harness, and artifacts (never bake into image)
 tests
+tests/automated
+tests/automated/logs
+
+# Documentation
 docs
 README.md

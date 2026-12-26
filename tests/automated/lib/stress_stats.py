@@ -55,7 +55,7 @@ def main() -> int:
         v for k, v in statuses.items() if k.isdigit() and 200 <= int(k) <= 299
     )
     ok = (
-        total == expected
+        (expected == 0 or total == expected)
         and errors == 0
         and server_errors == 0
         and successful + rate_limited == total

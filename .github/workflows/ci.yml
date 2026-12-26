@@ -18,6 +18,4 @@ jobs:
       - run: uv run pytest
       - run: bash -n tests/automated/harness.sh tests/automated/postmortem.sh
       - name: Build container image
-        run: |
-          cp .env.example .env
-          docker build -t portfolio-optimizer:ci .
+        run: docker build -t portfolio-optimizer:ci .

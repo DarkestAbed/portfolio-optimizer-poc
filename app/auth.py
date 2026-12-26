@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from app.errors import UnauthorizedError
 
 SUPPORTED_FEATURES = frozenset({"admin_overrides"})
+OPTIONAL_LIMIT_FIELDS = {"rate_limit_requests", "daily_quota_requests"}
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,8 @@ class APIKeyEntry:
     id: str
     role: str
     features: frozenset[str]
+    rate_limit_requests: int | None = None
+    daily_quota_requests: int | None = None
 
 
 @dataclass(frozen=True)
@@ -24,9 +27,19 @@ class Principal:
     role: str
     features: frozenset[str]
     key_id: str | None = None
+    rate_limit_requests: int | None = None
+    daily_quota_requests: int | None = None
 
 
 ANONYMOUS = Principal("anonymous", frozenset(), None)
+
+
+def _positive_int(value: object, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"API key {field_name} must be a positive integer")
+    return value
 
 
 def parse_api_keys(raw: str | None) -> dict[str, APIKeyEntry]:
@@ -41,11 +54,16 @@ def parse_api_keys(raw: str | None) -> dict[str, APIKeyEntry]:
 
     entries: dict[str, APIKeyEntry] = {}
     seen_ids: set[str] = set()
+    required = {"id", "role", "features"}
     for secret, value in data.items():
         if not isinstance(secret, str) or secret == "":
             raise ValueError("API key secrets must be non-empty strings")
-        if not isinstance(value, dict) or set(value) != {"id", "role", "features"}:
+        if not isinstance(value, dict):
+            raise ValueError("Each API key entry must be an object")
+        if not required.issubset(value):
             raise ValueError("Each API key entry must have id, role, and features")
+        if set(value) - required - OPTIONAL_LIMIT_FIELDS:
+            raise ValueError("API key entry has unknown fields")
         key_id = value.get("id")
         role = value.get("role")
         features = value.get("features")
@@ -64,15 +82,31 @@ def parse_api_keys(raw: str | None) -> dict[str, APIKeyEntry]:
             raise ValueError("Admin keys must include admin_overrides")
         if role == "user" and "admin_overrides" in feature_set:
             raise ValueError("User keys must not include admin_overrides")
+        rate_limit = _positive_int(value.get("rate_limit_requests"), "rate_limit_requests")
+        daily_quota = _positive_int(value.get("daily_quota_requests"), "daily_quota_requests")
         seen_ids.add(key_id)
-        entries[secret] = APIKeyEntry(key_id, role, feature_set)
+        entries[secret] = APIKeyEntry(
+            key_id,
+            role,
+            feature_set,
+            rate_limit_requests=rate_limit,
+            daily_quota_requests=daily_quota,
+        )
     return entries
 
 
-def resolve_principal(api_key: str | None, api_keys: Mapping[str, APIKeyEntry]) -> Principal:
+def resolve_principal(
+    api_key: str | None, api_keys: Mapping[str, APIKeyEntry]
+) -> Principal:
     if api_key is None or not api_keys:
         return ANONYMOUS
     for secret, entry in api_keys.items():
         if secrets.compare_digest(api_key, secret):
-            return Principal(entry.role, entry.features, entry.id)
+            return Principal(
+                entry.role,
+                entry.features,
+                entry.id,
+                rate_limit_requests=entry.rate_limit_requests,
+                daily_quota_requests=entry.daily_quota_requests,
+            )
     raise UnauthorizedError("Invalid API key")

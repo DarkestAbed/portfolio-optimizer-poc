@@ -20,16 +20,25 @@ LOCAL_MODE=1
 KEEP_RUNNING=0
 NO_BUILD=0
 BASE_URL=""
+LIMITED_URL=""
 PROJECT_NAME="${HARNESS_PROJECT:-portfolio-harness}"
 IMAGE="${HARNESS_IMAGE:-portfolio-optimizer:harness}"
 HARNESS_PORT="${HARNESS_PORT:-18080}"
+HARNESS_LIMITED_PORT="${HARNESS_LIMITED_PORT:-18082}"
 CURL_TIMEOUT="${CURL_TIMEOUT:-55}"
 STRESS_REQUESTS="${STRESS_REQUESTS:-24}"
 STRESS_CONCURRENCY="${STRESS_CONCURRENCY:-6}"
+SOAK_DURATION_S="${SOAK_DURATION_S:-8}"
+SOAK_CONCURRENCY="${SOAK_CONCURRENCY:-4}"
+FUZZ_CASES="${FUZZ_CASES:-24}"
 CSV=""
 USER_KEY="${HARNESS_USER_API_KEY:-}"
 ADMIN_KEY="${HARNESS_ADMIN_API_KEY:-}"
+RL_KEY="${HARNESS_RATE_LIMIT_KEY:-harness-rl-key}"
+QUOTA_KEY="${HARNESS_QUOTA_KEY:-harness-quota-key}"
+CONC_KEY="${HARNESS_CONCURRENCY_KEY:-harness-conc-key}"
 AUTH_AVAILABLE=0
+RATE_LIMIT_VERIFIED=0
 
 usage() {
   cat <<'EOF'
@@ -46,13 +55,17 @@ Options:
   --help               Show this help.
 
 Environment overrides:
-  HARNESS_PORT         Host port mapped by Compose (default 18080)
+  HARNESS_PORT         Host port mapped by Compose for api (default 18080)
+  HARNESS_LIMITED_PORT Host port mapped by Compose for api-limited (default 18082)
   HARNESS_IMAGE        Image tag (default portfolio-optimizer:harness)
   RESULTS_CSV          Dataset CSV (default ../returns.csv if present, else tests/fixtures/returns.csv)
   HARNESS_USER_API_KEY / HARNESS_ADMIN_API_KEY  Keys for auth/adversarial tests
-                       (local mode auto-loads placeholders from solution/.env)
+                       (local mode defaults to harness demo keys; external mode requires env keys)
   STRESS_REQUESTS      Number of stress requests (default 24)
   STRESS_CONCURRENCY   Parallel stress clients (default 6)
+  SOAK_DURATION_S      Soak duration seconds (default 8; 0 skips)
+  SOAK_CONCURRENCY     Soak workers (default 4)
+  FUZZ_CASES           Number of fuzz payloads (default 24)
   CURL_TIMEOUT         Per-request curl timeout seconds (default 55)
 
 Artifacts: tests/automated/logs/<run-id>/{report.md,summary.json,results.tsv,harness.log,responses/,payloads/,stress/,logs/}
@@ -106,12 +119,16 @@ write_meta() {
   cat > "$META_FILE" <<EOF
 mode=$mode_name
 base_url=$BASE_URL
+limited_url=$LIMITED_URL
 image=$IMAGE
 dataset=$CSV
 project=$PROJECT_NAME
 compose_file=$COMPOSE_FILE
 stress_requests=$STRESS_REQUESTS
 stress_concurrency=$STRESS_CONCURRENCY
+soak_duration_s=$SOAK_DURATION_S
+soak_concurrency=$SOAK_CONCURRENCY
+fuzz_cases=$FUZZ_CASES
 auth_keys_available=$AUTH_AVAILABLE
 started_utc=$(date -u +%FT%TZ)
 EOF
@@ -126,9 +143,10 @@ collect_logs() {
   if [[ $LOCAL_MODE -eq 1 ]]; then
     compose logs --no-color > "$LOGS_SUBDIR/api.log" 2>&1 || true
     compose ps > "$LOGS_SUBDIR/compose-ps.log" 2>&1 || true
-    local cid
-    cid="$(compose ps -q api 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$cid" ]]; then
+    local svc cid
+    for svc in api api-limited; do
+      cid="$(compose ps -q "$svc" 2>/dev/null | head -n 1 || true)"
+      [[ -n "$cid" ]] || continue
       docker inspect "$cid" 2>/dev/null | python3 -c '
 import json, sys
 try:
@@ -150,8 +168,8 @@ try:
     print(json.dumps(safe, indent=2))
 except Exception as exc:
     print(json.dumps({"error": str(exc)}))
-' > "$LOGS_SUBDIR/container-inspect.json" 2>/dev/null || true
-    fi
+' > "$LOGS_SUBDIR/container-inspect-${svc}.json" 2>/dev/null || true
+    done
   fi
 }
 
@@ -326,10 +344,25 @@ for line in open(sys.argv[1], encoding="utf-8", errors="replace").read().splitli
 errors = []
 if not headers.get("x-request-id"):
     errors.append("missing X-Request-ID")
+if headers.get("x-api-version") != "v1":
+    errors.append(f"api_version={headers.get('x-api-version')}")
 if headers.get("x-optimization-objective") != sys.argv[2]:
     errors.append(f"objective={headers.get('x-optimization-objective')}")
 if headers.get("x-optimization-fallback") != sys.argv[3]:
     errors.append(f"fallback={headers.get('x-optimization-fallback')}")
+for name, expected in {
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+}.items():
+    if headers.get(name) != expected:
+        errors.append(f"{name}={headers.get(name)}")
+if not headers.get("content-security-policy"):
+    errors.append("missing content-security-policy")
+if not headers.get("x-ratelimit-limit"):
+    errors.append("missing x-ratelimit-limit")
+if not headers.get("x-quota-limit"):
+    errors.append("missing x-quota-limit")
 try:
     cvar = float(headers.get("x-cvar95-achieved", "nan"))
     if not math.isfinite(cvar):
@@ -339,7 +372,7 @@ except ValueError:
 if errors:
     print("; ".join(errors))
     raise SystemExit(1)
-print(f"objective={headers.get('x-optimization-objective')} fallback={headers.get('x-optimization-fallback')} cvar={headers.get('x-cvar95-achieved')} request_id=present")
+print(f"objective={headers.get('x-optimization-objective')} fallback={headers.get('x-optimization-fallback')} cvar={headers.get('x-cvar95-achieved')} api_version=v1 request_id=present")
 PY
 )" && rc=0 || rc=$?
   if [[ $rc -eq 0 ]]; then
@@ -349,15 +382,19 @@ PY
   fi
 }
 
-wait_for_health() {
-  local i
+wait_for_url() {
+  local url="$1" outfile="$2" i
   for i in $(seq 1 90); do
-    if curl -fsS --max-time 2 "$BASE_URL/health" > "$LOG_DIR/tmp/health-wait.json" 2>/dev/null; then
+    if curl -fsS --max-time 2 "$url" > "$outfile" 2>/dev/null; then
       return 0
     fi
     sleep 0.5
   done
   return 1
+}
+
+wait_for_health() {
+  wait_for_url "$BASE_URL/health" "$LOG_DIR/tmp/health-wait.json"
 }
 
 injection_test() {
@@ -485,6 +522,12 @@ cyber_checks() {
   else
     record PASS CY_OPENAPI cyber "Public /openapi.json exposure" "status=$HTTP_STATUS"
   fi
+  http_run CY_METRICS "$BASE_URL/metrics"
+  if [[ "$HTTP_STATUS" == "200" ]]; then
+    record WARN CY_METRICS cyber "Public /metrics endpoint exposed (POC)" "status=200; restrict at Fly edge/private network in production"
+  else
+    record PASS CY_METRICS cyber "Metrics endpoint exposure" "status=$HTTP_STATUS"
+  fi
 
   cyber_headers
 
@@ -500,7 +543,9 @@ cyber_checks() {
   curl_case CY_TRACE cyber "TRACE method rejected" 405 - -X TRACE "$BASE_URL/health"
   curl_case CY_DELETE cyber "DELETE on optimize endpoint rejected" 405 - -X DELETE "$BASE_URL/optimize-portfolio"
 
-  if grep -R -n -E 'Traceback \(most recent|File "/app/|app\.domain|internal solver detail' "$RESP_DIR" > "$LOGS_SUBDIR/leak-scan.log" 2>&1; then
+  local leak_paths=("$RESP_DIR")
+  [[ -d "$STRESS_DIR/concurrency" ]] && leak_paths+=("$STRESS_DIR/concurrency")
+  if grep -R -n -E 'Traceback \(most recent|File "/app/|app\.domain|internal solver detail' "${leak_paths[@]}" > "$LOGS_SUBDIR/leak-scan.log" 2>&1; then
     record FAIL CY_LEAKS cyber "No tracebacks/internal paths leaked in responses" "matches in logs/leak-scan.log"
   else
     record PASS CY_LEAKS cyber "No tracebacks/internal paths leaked in responses" "clean"
@@ -513,27 +558,20 @@ cyber_checks() {
     else
       record PASS CY_API_LOG cyber "Server log has no traceback text" "clean"
     fi
-    local uid mode
+    local uid
     uid="$(compose exec -T api id -u 2>/dev/null | tr -d '[:space:]')"
     if [[ "$uid" =~ ^[0-9]+$ && "$uid" != "0" ]]; then
       record PASS CY_CONTAINER_USER cyber "Container runs as non-root" "uid=$uid"
     else
       record FAIL CY_CONTAINER_USER cyber "Container runs as non-root" "uid=${uid:-unknown}"
     fi
-    mode="$(compose exec -T api stat -c %a /app/.env 2>/dev/null | tr -d '[:space:]')"
-    if [[ "$mode" == "600" ]]; then
-      record PASS CY_ENV_MODE cyber ".env file mode inside container is 600" "mode=$mode"
+    if compose exec -T api test ! -f /app/.env >/dev/null 2>&1; then
+      record PASS CY_CONTAINER_ENV cyber "No .env file in container (env vars/Fly secrets only)" "absent"
     else
-      record FAIL CY_ENV_MODE cyber ".env file mode inside container is 600" "mode=${mode:-missing}"
-    fi
-    if compose exec -T api test -f /app/.env >/dev/null 2>&1; then
-      record WARN CY_CONTAINER_ENV cyber "POC .env is baked into the container image" "documented cold-start POC risk; prefer runtime secrets in production"
-    else
-      record PASS CY_CONTAINER_ENV cyber "No .env file in container" "absent"
+      record FAIL CY_CONTAINER_ENV cyber "No .env file in container (env vars/Fly secrets only)" "present"
     fi
   else
     record SKIP CY_CONTAINER_USER cyber "Container runs as non-root" "external mode"
-    record SKIP CY_ENV_MODE cyber ".env file mode inside container" "external mode"
     record SKIP CY_CONTAINER_ENV cyber "Container .env check" "external mode"
   fi
 
@@ -551,23 +589,23 @@ cyber_checks() {
   fi
 
   if [[ -d "$SOLUTION_ROOT/.git" ]]; then
-    if git -C "$SOLUTION_ROOT" check-ignore -q .env; then
-      record PASS CY_GITIGNORE cyber ".env is gitignored" "ignored"
+    if git -C "$SOLUTION_ROOT" ls-files | grep -qE '(^|/)\.env($|\.)'; then
+      record FAIL CY_GIT_SECRETS cyber "No .env files tracked by git" "tracked .env file"
     else
-      record FAIL CY_GITIGNORE cyber ".env is gitignored" "not ignored"
+      record PASS CY_GIT_SECRETS cyber "No .env files tracked by git" "clean"
     fi
-    if git -C "$SOLUTION_ROOT" ls-files --error-unmatch .env >/dev/null 2>&1; then
-      record FAIL CY_GIT_TRACKED cyber ".env is not tracked by git" "tracked"
+    if grep -qE '^\.env($|\.\*)' "$SOLUTION_ROOT/.dockerignore" 2>/dev/null; then
+      record PASS CY_DOCKERIGNORE cyber ".env files are dockerignored" "excluded from build context"
     else
-      record PASS CY_GIT_TRACKED cyber ".env is not tracked by git" "untracked"
+      record FAIL CY_DOCKERIGNORE cyber ".env files are dockerignored" "not excluded"
     fi
-    if git -C "$SOLUTION_ROOT" ls-files --error-unmatch .env.example >/dev/null 2>&1; then
-      record PASS CY_ENV_EXAMPLE cyber ".env.example is tracked" "tracked"
+    if [[ ! -e "$SOLUTION_ROOT/.env" && ! -e "$SOLUTION_ROOT/.env.example" ]]; then
+      record PASS CY_NO_DOTENV cyber "No .env/.env.example files in workspace (env vars/Fly secrets only)" "absent"
     else
-      record FAIL CY_ENV_EXAMPLE cyber ".env.example is tracked" "missing"
+      record WARN CY_NO_DOTENV cyber "Local .env file present (ignored; production must use env vars)" "found .env file"
     fi
   else
-    record SKIP CY_GITIGNORE cyber ".env is gitignored" "not a git repo"
+    record SKIP CY_GIT_SECRETS cyber "No .env files tracked by git" "not a git repo"
   fi
 
   if [[ "$BASE_URL" == https://* ]]; then
@@ -576,7 +614,9 @@ cyber_checks() {
     record WARN CY_TLS cyber "Target uses HTTP (localhost POC)" "TLS expected at Fly.io edge for production"
   fi
 
-  if [[ -f "$LOG_DIR/stress-summary.json" ]]; then
+  if [[ "$RATE_LIMIT_VERIFIED" -eq 1 ]]; then
+    record PASS CY_RATE_LIMIT cyber "Rate limiting, daily quotas, and concurrency throttling verified" "limited-service tests passed"
+  elif [[ -f "$LOG_DIR/stress-summary.json" ]]; then
     local rl
     rl="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rate_limited", 0))' "$LOG_DIR/stress-summary.json" 2>/dev/null || echo 0)"
     if [[ "$rl" == "0" ]]; then
@@ -592,6 +632,308 @@ cyber_checks() {
     record WARN CY_AUTH_OPEN cyber "Anonymous access allowed by design (POC)" "X-API-Key optional; no key required"
   else
     record WARN CY_AUTH_OPEN cyber "Anonymous access / API key policy" "API key tests skipped (keys not configured in harness env)"
+  fi
+}
+
+
+metrics_test() {
+  http_run METRICS "$BASE_URL/metrics"
+  local status="$HTTP_STATUS"
+  local ok=1
+  local detail="status=$status"
+  if [[ "$status" != "200" ]]; then
+    ok=0
+    detail="$detail; expected 200"
+  else
+    if ! grep -q 'portfolio_optimize_requests_total' "$HTTP_BODY"; then
+      ok=0
+      detail="$detail; missing request counter"
+    fi
+    if ! grep -q 'portfolio_optimize_outcomes_total' "$HTTP_BODY"; then
+      ok=0
+      detail="$detail; missing outcome counter"
+    fi
+    if ! grep -q 'portfolio_optimize_request_duration_seconds_bucket' "$HTTP_BODY"; then
+      ok=0
+      detail="$detail; missing latency histogram"
+    fi
+    local ctype
+    ctype="$(get_header "$HTTP_HEADERS" "content-type")"
+    [[ "$ctype" == text/plain* ]] || { ok=0; detail="$detail; content-type=$ctype"; }
+    [[ $ok -eq 1 ]] && detail="$detail; metrics counters exported"
+  fi
+  if [[ $ok -eq 1 ]]; then
+    record PASS METRICS observability "Prometheus-style metrics endpoint exports counters/histograms" "$detail"
+  else
+    record FAIL METRICS observability "Prometheus-style metrics endpoint exports counters/histograms" "$detail"
+  fi
+}
+
+idempotency_tests() {
+  local path="$BASE_URL/v1/optimize-portfolio" key="harness-idem-1" longkey
+  longkey="$(python3 -c 'print("x" * 129)')"
+  http_run IDEM1 -X POST "$path" -H "Idempotency-Key: $key" \
+    -F "file=@${CSV};filename=returns.csv;type=text/csv" \
+    -F "risk_level=1.0" -F "max_weight=0.15"
+  local s1="$HTTP_STATUS"
+  http_run IDEM2 -X POST "$path" -H "Idempotency-Key: $key" \
+    -F "file=@${CSV};filename=returns.csv;type=text/csv" \
+    -F "risk_level=1.0" -F "max_weight=0.15"
+  local s2="$HTTP_STATUS"
+  local r1 r2 keyh ok=1 detail="first=$s1 replay=$s2"
+  r1="$(get_header "$RESP_DIR/IDEM1.headers" "idempotency-replayed")"
+  r2="$(get_header "$RESP_DIR/IDEM2.headers" "idempotency-replayed")"
+  keyh="$(get_header "$RESP_DIR/IDEM1.headers" "idempotency-key")"
+  [[ "$s1" == "200" && "$s2" == "200" ]] || { ok=0; detail="$detail; expected 200/200"; }
+  [[ "$r1" == "false" && "$r2" == "true" ]] || { ok=0; detail="$detail; replayed=$r1/$r2"; }
+  [[ "$keyh" == "$key" ]] || { ok=0; detail="$detail; key header=$keyh"; }
+  if ! cmp -s "$RESP_DIR/IDEM1.body" "$RESP_DIR/IDEM2.body"; then
+    ok=0
+    detail="$detail; replayed body differs"
+  fi
+  if [[ $ok -eq 1 ]]; then
+    record PASS IDEM functional "Idempotency-Key replay returns identical body without re-solving" "$detail"
+  else
+    record FAIL IDEM functional "Idempotency-Key replay returns identical body without re-solving" "$detail"
+  fi
+
+  http_run IDEM3 -X POST "$path" -H "Idempotency-Key: $key" \
+    -F "file=@${CSV};filename=returns.csv;type=text/csv" \
+    -F "risk_level=0.015" -F "max_weight=0.15"
+  local c3
+  c3="$(json_code "$HTTP_BODY")"
+  if [[ "$HTTP_STATUS" == "409" && "$c3" == "idempotency_conflict" ]]; then
+    record PASS IDEM_CONFLICT functional "Idempotency-Key reuse with a different payload returns 409" "status=409 code=$c3"
+  else
+    record FAIL IDEM_CONFLICT functional "Idempotency-Key reuse with a different payload returns 409" "status=$HTTP_STATUS code=$c3"
+  fi
+
+  http_run IDEM4 -X POST "$path" -H "Idempotency-Key: $longkey" \
+    -F "file=@${CSV};filename=returns.csv;type=text/csv" \
+    -F "risk_level=1.0" -F "max_weight=0.15"
+  local c4
+  c4="$(json_code "$HTTP_BODY")"
+  if [[ "$HTTP_STATUS" == "422" && "$c4" == "validation_error" ]]; then
+    record PASS IDEM_KEY functional "Invalid Idempotency-Key rejected" "status=422 code=$c4"
+  else
+    record FAIL IDEM_KEY functional "Invalid Idempotency-Key rejected" "status=$HTTP_STATUS code=$c4"
+  fi
+}
+
+limit_tests() {
+  if [[ -z "$LIMITED_URL" ]]; then
+    record SKIP LIMIT_RATE limits "Rate limit enforcement" "external mode / no limited service"
+    record SKIP LIMIT_QUOTA limits "Daily quota enforcement" "external mode / no limited service"
+    record SKIP LIMIT_CONC limits "Concurrency throttle enforcement" "external mode / no limited service"
+    return
+  fi
+  local url="$LIMITED_URL/v1/optimize-portfolio" i status code ok detail
+  local rate_ok=0 quota_ok=0 conc_ok=0
+
+  local -a statuses=() codes=()
+  for i in 1 2 3 4; do
+    http_run "RL$i" -X POST "$url" -H "X-API-Key: $RL_KEY" \
+      -F "file=@${CSV};filename=returns.csv;type=text/csv" \
+      -F "risk_level=1.0" -F "max_weight=0.15"
+    statuses[$i]="$HTTP_STATUS"
+    codes[$i]="$(json_code "$HTTP_BODY")"
+  done
+  ok=1
+  for i in 1 2 3; do [[ "${statuses[$i]}" == "200" ]] || ok=0; done
+  [[ "${statuses[4]}" == "429" && "${codes[4]}" == "rate_limited" ]] || ok=0
+  local retry limit_hdr
+  retry="$(get_header "$RESP_DIR/RL4.headers" "retry-after")"
+  limit_hdr="$(get_header "$RESP_DIR/RL4.headers" "x-ratelimit-limit")"
+  [[ "$retry" =~ ^[0-9]+$ && "$retry" -ge 1 ]] || ok=0
+  [[ "$limit_hdr" == "3" ]] || ok=0
+  detail="statuses=${statuses[*]} codes=${codes[*]} retry_after=$retry limit=$limit_hdr"
+  if [[ $ok -eq 1 ]]; then
+    record PASS LIMIT_RATE limits "Per-key token bucket rate limit returns 429 + Retry-After" "$detail"
+    rate_ok=1
+  else
+    record FAIL LIMIT_RATE limits "Per-key token bucket rate limit returns 429 + Retry-After" "$detail"
+  fi
+
+  statuses=(); codes=()
+  for i in 1 2 3 4; do
+    http_run "QD$i" -X POST "$url" -H "X-API-Key: $QUOTA_KEY" \
+      -F "file=@${CSV};filename=returns.csv;type=text/csv" \
+      -F "risk_level=1.0" -F "max_weight=0.15"
+    statuses[$i]="$HTTP_STATUS"
+    codes[$i]="$(json_code "$HTTP_BODY")"
+  done
+  ok=1
+  for i in 1 2 3; do [[ "${statuses[$i]}" == "200" ]] || ok=0; done
+  [[ "${statuses[4]}" == "429" && "${codes[4]}" == "quota_exceeded" ]] || ok=0
+  retry="$(get_header "$RESP_DIR/QD4.headers" "retry-after")"
+  local quota_hdr
+  quota_hdr="$(get_header "$RESP_DIR/QD4.headers" "x-quota-limit")"
+  [[ "$retry" =~ ^[0-9]+$ && "$retry" -ge 1 ]] || ok=0
+  [[ "$quota_hdr" == "3" ]] || ok=0
+  detail="statuses=${statuses[*]} codes=${codes[*]} retry_after=$retry quota=$quota_hdr"
+  if [[ $ok -eq 1 ]]; then
+    record PASS LIMIT_QUOTA limits "Per-key daily quota returns 429 quota_exceeded" "$detail"
+    quota_ok=1
+  else
+    record FAIL LIMIT_QUOTA limits "Per-key daily quota returns 429 quota_exceeded" "$detail"
+  fi
+
+  local conc_dir="$STRESS_DIR/concurrency"
+  mkdir -p "$conc_dir"
+  rm -f "$conc_dir"/* 2>/dev/null || true
+  for i in 1 2 3 4 5 6; do
+    (
+      curl -sS --max-time "$CURL_TIMEOUT" -o "$conc_dir/body$i" -D "$conc_dir/headers$i" \
+        -w '%{http_code}' -X POST "$url" -H "X-API-Key: $CONC_KEY" \
+        -F "file=@${CSV};filename=returns.csv;type=text/csv" \
+        -F "risk_level=1.0" -F "max_weight=0.15" \
+        > "$conc_dir/status$i" 2>"$conc_dir/err$i" || echo "000" > "$conc_dir/status$i"
+    ) &
+  done
+  wait
+  local ok_count=0 conc_count=0 other_count=0 c
+  for i in 1 2 3 4 5 6; do
+    status="$(tr -d '[:space:]' < "$conc_dir/status$i" 2>/dev/null || echo 000)"
+    code="$(json_code "$conc_dir/body$i")"
+    if [[ "$status" == "200" ]]; then
+      ok_count=$((ok_count + 1))
+    elif [[ "$status" == "429" && "$code" == "concurrency_limit" ]]; then
+      conc_count=$((conc_count + 1))
+    else
+      other_count=$((other_count + 1))
+    fi
+  done
+  detail="200=$ok_count concurrency_limit_429=$conc_count other=$other_count"
+  if [[ $ok_count -ge 1 && $conc_count -ge 1 && $other_count -eq 0 ]]; then
+    record PASS LIMIT_CONC limits "Global concurrency throttle rejects overlapping work" "$detail"
+    conc_ok=1
+  else
+    record FAIL LIMIT_CONC limits "Global concurrency throttle rejects overlapping work" "$detail"
+  fi
+  if [[ $rate_ok -eq 1 && $quota_ok -eq 1 && $conc_ok -eq 1 ]]; then
+    RATE_LIMIT_VERIFIED=1
+  fi
+}
+
+run_fuzz() {
+  local fuzz_dir="$LOG_DIR/fuzz"
+  mkdir -p "$fuzz_dir/responses"
+  local results_file="$fuzz_dir/fuzz-results.tsv"
+  : > "$results_file"
+  local ok=1 total=0 failed=0 fail_detail="" f id status case_ok reason
+  for f in "$fuzz_dir"/payloads/case_*.csv; do
+    [[ -f "$f" ]] || continue
+    id="FUZZ_$(basename "$f" .csv)"
+    http_run "$id" -X POST "$BASE_URL/v1/optimize-portfolio" \
+      -F "file=@${f};filename=$(basename "$f");type=text/csv" \
+      -F "risk_level=1.0" -F "max_weight=0.15"
+    status="$HTTP_STATUS"
+    case_ok=1
+    reason=""
+    total=$((total + 1))
+    if [[ "$status" == "200" ]]; then
+      python3 - "$HTTP_BODY" "$status" <<'PYCHECK'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8", errors="replace"))
+except Exception:
+    raise SystemExit(1)
+if sys.argv[2] == "200":
+    if not isinstance(data, dict) or not isinstance(data.get("optimal_portfolio"), dict):
+        raise SystemExit(1)
+else:
+    detail = data.get("detail") if isinstance(data, dict) else None
+    if not isinstance(detail, dict) or not detail.get("code") or not detail.get("message"):
+        raise SystemExit(1)
+PYCHECK
+      if [[ $? -eq 0 ]]; then case_ok=1; else case_ok=0; fi
+    elif [[ "$status" =~ ^4[0-9][0-9]$ ]]; then
+      python3 - "$HTTP_BODY" "$status" <<'PYCHECK'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8", errors="replace"))
+except Exception:
+    raise SystemExit(1)
+detail = data.get("detail") if isinstance(data, dict) else None
+if not isinstance(detail, dict) or not detail.get("code") or not detail.get("message"):
+    raise SystemExit(1)
+PYCHECK
+      if [[ $? -eq 0 ]]; then case_ok=1; else case_ok=0; fi
+    else
+      case_ok=0
+      reason="unexpected status=$status"
+    fi
+    if grep -qi 'Traceback' "$HTTP_BODY" 2>/dev/null; then
+      case_ok=0
+      reason="traceback in body"
+    fi
+    printf '%s\t%s\t%s\n' "$id" "$status" "$case_ok" >> "$results_file"
+    if [[ $case_ok -ne 1 ]]; then
+      ok=0
+      failed=$((failed + 1))
+      [[ -n "$fail_detail" ]] || fail_detail="$id status=$status ${reason}"
+    fi
+  done
+  if [[ $total -eq 0 ]]; then
+    ok=0
+    fail_detail="no fuzz payloads generated"
+  fi
+  if ! curl -fsS --max-time 5 "$BASE_URL/health" >/dev/null 2>&1; then
+    ok=0
+    fail_detail="$fail_detail; health failed after fuzz"
+  fi
+  if [[ $ok -eq 1 ]]; then
+    record PASS FUZZ fuzz "Deterministic fuzz CSVs handled without 5xx, crashes, or tracebacks" "cases=$total statuses=200/4xx"
+  else
+    record FAIL FUZZ fuzz "Deterministic fuzz CSVs handled without 5xx, crashes, or tracebacks" "cases=$total failed=$failed first=${fail_detail:-none}"
+  fi
+}
+
+run_soak() {
+  if [[ "$SOAK_DURATION_S" == "0" ]]; then
+    record SKIP SOAK soak "Sustained soak traffic has no 5xx/errors" "SOAK_DURATION_S=0"
+    return
+  fi
+  local soak_dir="$LOG_DIR/soak"
+  mkdir -p "$soak_dir/raw"
+  rm -f "$soak_dir"/raw/* 2>/dev/null || true
+  local mem_before="" mem_after=""
+  if [[ $LOCAL_MODE -eq 1 ]]; then
+    mem_before="$(compose stats --no-stream --format '{{.MemUsage}}' api 2>/dev/null | head -n 1 || true)"
+  fi
+  local start_ns end_ns wall_ms end_epoch w rc out
+  start_ns="$(date +%s%N)"
+  end_epoch=$(( $(date +%s) + SOAK_DURATION_S ))
+  export BASE_URL CSV CURL_TIMEOUT SOAK_DIR="$soak_dir"
+  for w in $(seq 1 "$SOAK_CONCURRENCY"); do
+    (
+      i=0
+      while [[ $(date +%s) -lt $end_epoch ]]; do
+        i=$((i + 1))
+        out_file="$SOAK_DIR/raw/${w}-${i}.out"
+        err_file="$SOAK_DIR/raw/${w}-${i}.err"
+        code=$(curl -sS --max-time "$CURL_TIMEOUT" -o /dev/null -w "%{http_code},%{time_total}" \
+          -X POST "$BASE_URL/v1/optimize-portfolio" \
+          -F "file=@$CSV;filename=returns.csv;type=text/csv" \
+          -F "risk_level=1.0" -F "max_weight=0.15" 2>"$err_file")
+        rrc=$?
+        if [[ $rrc -ne 0 ]]; then printf 'ERR,%s\n' "$rrc" > "$out_file"; else printf '%s\n' "$code" > "$out_file"; fi
+      done
+    ) &
+  done
+  wait
+  end_ns="$(date +%s%N)"
+  wall_ms=$(( (end_ns - start_ns) / 1000000 ))
+  if [[ $LOCAL_MODE -eq 1 ]]; then
+    mem_after="$(compose stats --no-stream --format '{{.MemUsage}}' api 2>/dev/null | head -n 1 || true)"
+  fi
+  out="$(python3 "$SCRIPT_DIR/lib/stress_stats.py" "$soak_dir" 0 "$SOAK_CONCURRENCY" "$wall_ms" "$LOG_DIR/soak-summary.json" 2>&1)" && rc=0 || rc=$?
+  echo "$out" > "$LOGS_SUBDIR/soak.log"
+  local detail="duration=${SOAK_DURATION_S}s concurrency=$SOAK_CONCURRENCY wall=${wall_ms}ms mem_before=${mem_before:-n/a} mem_after=${mem_after:-n/a}"
+  if [[ $rc -eq 0 ]]; then
+    record PASS SOAK soak "Sustained soak traffic has no 5xx/errors" "$detail"
+  else
+    record FAIL SOAK soak "Sustained soak traffic has no 5xx/errors" "$detail; see logs/soak.log"
   fi
 }
 
@@ -641,11 +983,34 @@ if [[ $LOCAL_MODE -eq 1 ]]; then
   fi
 fi
 
-if [[ $EXTERNAL_MODE -eq 0 && -f "$SOLUTION_ROOT/.env" ]]; then
-  [[ -n "$USER_KEY" ]] || USER_KEY="$(python3 "$SCRIPT_DIR/lib/load_env_keys.py" "$SOLUTION_ROOT/.env" user 2>/dev/null || true)"
-  [[ -n "$ADMIN_KEY" ]] || ADMIN_KEY="$(python3 "$SCRIPT_DIR/lib/load_env_keys.py" "$SOLUTION_ROOT/.env" admin 2>/dev/null || true)"
-fi
-if [[ -n "$USER_KEY" && -n "$ADMIN_KEY" ]]; then
+if [[ $LOCAL_MODE -eq 1 ]]; then
+  USER_KEY="${USER_KEY:-harness-user-key}"
+  ADMIN_KEY="${ADMIN_KEY:-harness-admin-key}"
+  API_KEYS_JSON="$(python3 - "$USER_KEY" "$ADMIN_KEY" <<'PYKEYS'
+import json, sys
+print(json.dumps({
+    sys.argv[1]: {"id": "user-1", "role": "user", "features": []},
+    sys.argv[2]: {"id": "admin-1", "role": "admin", "features": ["admin_overrides"]},
+}))
+PYKEYS
+)"
+  API_KEYS_JSON_LIMITED="$(python3 - "$RL_KEY" "$QUOTA_KEY" "$CONC_KEY" <<'PYKEYS'
+import json, sys
+print(json.dumps({
+    sys.argv[1]: {"id": "rl-1", "role": "user", "features": [], "rate_limit_requests": 3},
+    sys.argv[2]: {"id": "quota-1", "role": "user", "features": [], "daily_quota_requests": 3},
+    sys.argv[3]: {"id": "conc-1", "role": "user", "features": []},
+}))
+PYKEYS
+)"
+  export API_KEYS_JSON API_KEYS_JSON_LIMITED
+  export API_RATE_LIMIT_REQUESTS="${API_RATE_LIMIT_REQUESTS:-10000}"
+  export API_DAILY_QUOTA_REQUESTS="${API_DAILY_QUOTA_REQUESTS:-100000}"
+  export API_MAX_CONCURRENT_REQUESTS="${API_MAX_CONCURRENT_REQUESTS:-16}"
+  export DOCS_ENABLED="${DOCS_ENABLED:-false}"
+  export METRICS_ENABLED="${METRICS_ENABLED:-true}"
+  AUTH_AVAILABLE=1
+elif [[ -n "$USER_KEY" && -n "$ADMIN_KEY" ]]; then
   AUTH_AVAILABLE=1
 fi
 BASE_URL="${BASE_URL%/}"
@@ -669,11 +1034,18 @@ if [[ $LOCAL_MODE -eq 1 ]]; then
     exit 1
   fi
   BASE_URL="http://127.0.0.1:${HARNESS_PORT}"
+  LIMITED_URL="http://127.0.0.1:${HARNESS_LIMITED_PORT}"
   write_meta
   if wait_for_health; then
     record PASS BOOT compose "Service ready on localhost" "$BASE_URL/health"
   else
     record FAIL BOOT compose "Service ready on localhost" "health check timed out; see logs/api.log"
+    exit 1
+  fi
+  if wait_for_url "$LIMITED_URL/health" "$LOG_DIR/tmp/health-limited-wait.json"; then
+    record PASS BOOT_LIMITED compose "Limited service ready on localhost" "$LIMITED_URL/health"
+  else
+    record FAIL BOOT_LIMITED compose "Limited service ready on localhost" "health check timed out; see logs/api.log"
     exit 1
   fi
 else
@@ -691,10 +1063,12 @@ fi
 # Payloads
 # ---------------------------------------------------------------------------
 MARKER="/tmp/harness_pwned_${RUN_ID}"
-if python3 "$SCRIPT_DIR/lib/make_payloads.py" "$PAYLOAD_DIR" "$MARKER" > "$LOGS_SUBDIR/payloads.log" 2>&1; then
-  record PASS PAYLOADS setup "Adversarial CSV payloads generated" "count=$(find "$PAYLOAD_DIR" -type f | wc -l | tr -d ' ')"
+FUZZ_PAYLOAD_DIR="$LOG_DIR/fuzz/payloads"
+if python3 "$SCRIPT_DIR/lib/make_payloads.py" "$PAYLOAD_DIR" "$MARKER" > "$LOGS_SUBDIR/payloads.log" 2>&1 \
+   && python3 "$SCRIPT_DIR/lib/make_fuzz_payloads.py" "$FUZZ_PAYLOAD_DIR" "$FUZZ_CASES" 1337 >> "$LOGS_SUBDIR/payloads.log" 2>&1; then
+  record PASS PAYLOADS setup "Adversarial/fuzz CSV payloads generated" "adversarial=$(find "$PAYLOAD_DIR" -type f | wc -l | tr -d ' ') fuzz=$FUZZ_CASES"
 else
-  record FAIL PAYLOADS setup "Adversarial CSV payloads generated" "see logs/payloads.log"
+  record FAIL PAYLOADS setup "Adversarial/fuzz CSV payloads generated" "see logs/payloads.log"
   exit 1
 fi
 
@@ -730,6 +1104,13 @@ portfolio_case F08 functional "Quoted/unicode tickers round-trip" "1.0" "0.8" "a
   -X POST "$BASE_URL/optimize-portfolio" \
   -F "file=@${PAYLOAD_DIR}/quoted_unicode.csv;filename=quoted_unicode.csv;type=text/csv" \
   -F "risk_level=1.0" -F "max_weight=0.8"
+
+portfolio_case F03V functional "Versioned /v1/optimize-portfolio sample" "1.0" "0.15" "none" "$CSV" \
+  -X POST "$BASE_URL/v1/optimize-portfolio" \
+  -F "file=@${CSV};filename=returns.csv;type=text/csv" \
+  -F "risk_level=1.0" -F "max_weight=0.15"
+metrics_test
+idempotency_tests
 
 # ---------------------------------------------------------------------------
 # Adversarial tests
@@ -830,9 +1211,12 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Stress test
+# Stress, soak, fuzz, and rate/quota/concurrency tests
 # ---------------------------------------------------------------------------
 run_stress
+run_soak
+run_fuzz
+limit_tests
 
 # ---------------------------------------------------------------------------
 # Cyber assessment

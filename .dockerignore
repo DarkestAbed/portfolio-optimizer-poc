@@ -1,6 +1,8 @@
 # Version control / tooling
 .git
 .gitignore
+.env
+.env.*
 .venv
 .superpowers
 .pytest_cache

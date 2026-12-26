@@ -64,15 +64,13 @@ def test_resolve_principal_policies():
     assert resolve_principal("anything", {}).role == "anonymous"
 
 
-def test_settings_from_env_reads_dotenv_and_env_precedence(tmp_path, monkeypatch):
-    dotenv = tmp_path / ".env"
-    dotenv.write_text(
-        'DEFAULT_MIN_OBSERVATIONS=5\nREQUEST_TIMEOUT_S=10\nAPI_KEYS_JSON={"k":{"id":"u1","role":"user","features":[]}}\n'
+def test_settings_from_env_reads_environment_variables(monkeypatch):
+    monkeypatch.setenv("DEFAULT_MIN_OBSERVATIONS", "5")
+    monkeypatch.setenv("REQUEST_TIMEOUT_S", "10")
+    monkeypatch.setenv(
+        "API_KEYS_JSON",
+        '{"k":{"id":"u1","role":"user","features":[]}}',
     )
-    monkeypatch.setenv("ENV_FILE", str(dotenv))
-    monkeypatch.delenv("DEFAULT_MIN_OBSERVATIONS", raising=False)
-    monkeypatch.delenv("REQUEST_TIMEOUT_S", raising=False)
-    monkeypatch.delenv("API_KEYS_JSON", raising=False)
     s = Settings.from_env()
     assert s.default_min_observations == 5
     assert s.request_timeout_s == 10.0

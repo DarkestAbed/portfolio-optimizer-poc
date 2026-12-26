@@ -527,3 +527,20 @@ The implementation plan (`superpowers:writing-plans` after this spec is approved
 - Decisions/experiments: `docs/research/20261225-portfolio-optimization-techniques-v3.md` (authoritative), v2 (CVaR LP, Polars benchmarks, package footprint), v1 (metric background/references).
 - Superpowers workflow: brainstorming/spec (this document) -> writing-plans -> TDD execution -> verification-before-completion -> deploy.
 - All open decisions from v3 §7 are confirmed and incorporated in section 3.1; no unresolved product choices remain for the plan.
+
+
+---
+
+## 8. Addendum — Production Hardening Implemented (2026-12-25)
+
+The following hardening supersedes the earlier `.env`-based configuration notes in this spec:
+
+- **Configuration:** environment variables only; python-dotenv and `.env`/`.env.example` removed. Fly.io uses `fly secrets` / deploy env vars; `.env*` remains gitignored and dockerignored defensively. No `.env` in the container image.
+- **API versioning/idempotency:** primary `POST /v1/optimize-portfolio`, legacy `POST /optimize-portfolio` (deprecated alias); `X-API-Version: v1`; optional `Idempotency-Key` (1-128 printable ASCII) with in-memory TTL cache, `Idempotency-Replayed` header, 409 `idempotency_conflict` on payload mismatch.
+- **Rate limiting/quotas/throttling:** token bucket (`RATE_LIMIT_REQUESTS`/`RATE_LIMIT_WINDOW_S`), daily UTC quota (`DAILY_QUOTA_REQUESTS`), global concurrency throttle (`MAX_CONCURRENT_REQUESTS`), per-key limits in `API_KEYS_JSON`, 429 with `Retry-After`/rate/quota headers; in-memory per process (documented multi-machine limitation).
+- **ASGI max body size:** `MaxBodySizeMiddleware` enforces `MAX_BODY_BYTES` on Content-Length and streaming receive before multipart parsing -> 413 `file_too_large`.
+- **Security:** security headers (nosniff/DENY/referrer/CSP/Permissions-Policy/HSTS on HTTPS), no Uvicorn server banner, docs/OpenAPI disabled by default (`DOCS_ENABLED`), CORS off, generic 5xx, no `.env`; non-root container.
+- **Observability:** `GET /metrics` Prometheus text counters/histogram/outcomes/rate-limit/timeout/replay metrics, structured JSON logs, SLO/alert/runbook docs in `docs/operations/`.
+- **Worker/timeout handling:** concurrency lease released in worker `finally`; idempotent leases; timeout/cancel-safe; `ActiveWorkTracker` + lifespan graceful shutdown wait (`SHUTDOWN_GRACE_S`).
+- **Model governance:** model card/governance in `docs/model-governance/2026-12-25-cvar-portfolio-model-governance.md` (copied at repo root `docs/model-governance/`).
+- **Harness:** local `api` + `api-limited` Compose services, versioned/idempotency/metrics/limits/fuzz/soak/cyber checks, env-generated demo keys (no `.env`).

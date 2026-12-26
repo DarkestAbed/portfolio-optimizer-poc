@@ -1,87 +1,85 @@
 # Automated External Smoke Harness
 
-Bash-driven harness located at `tests/automated/harness.sh` for external/local smoke testing,
-adversarial testing, stress testing, and a lightweight cyber assessment.
+Bash-driven harness at `tests/automated/harness.sh` for external/local smoke, adversarial, fuzz, stress, soak, and cyber testing of the hardened service.
 
 ## Prerequisites
 
 - `bash` (4+), `curl`, `python3` (stdlib only on the host)
-- Local mode (default): `docker` with a running daemon and Docker Compose (`docker compose`)
-- The solution `.env` at the repo root for local auth tests (optional; auto-loaded for the first
-  user/admin keys from `API_KEYS_JSON`; keys are never printed or written to logs)
-- Dataset: defaults to `../returns.csv` if present (the exercise dataset), else
-  `tests/fixtures/returns.csv`; override with `RESULTS_CSV=/path/to/file.csv`
+- Local mode (default): `docker` + running daemon + Docker Compose (`docker compose`)
+- Dataset: defaults to `../returns.csv` if present, else `tests/fixtures/returns.csv`; override with `RESULTS_CSV=/path`
+- **No `.env` file is used.** Local mode generates demo API keys and passes them to containers via environment variables; external mode reads `HARNESS_USER_API_KEY` / `HARNESS_ADMIN_API_KEY` from the environment (auth tests SKIP if unset).
 
 ## Usage
 
 ```bash
-# Default: build image, provision Compose, run all checks, tear down, save logs
+# Default: build image, provision Compose (api + api-limited), run all checks, tear down, save logs
 bash tests/automated/harness.sh
 
 # Keep the Compose stack running for post-mortem inspection
 bash tests/automated/harness.sh --keep
 
-# Reuse an already-built image
+# Reuse an existing image
 bash tests/automated/harness.sh --no-build
 
-# External target (e.g. Fly.io URL later); skip build/compose
+# External target (e.g. Fly.io URL later); skips build/compose/limited-service tests
 HARNESS_USER_API_KEY=... HARNESS_ADMIN_API_KEY=... \
   bash tests/automated/harness.sh --base-url https://your-app.fly.dev
 
-# Read-only post-mortem helper (defaults to the latest run)
-bash tests/automated/postmortem.sh
-bash tests/automated/postmortem.sh tests/automated/logs/run-YYYYMMDD-HHMMSS-PID
+bash tests/automated/postmortem.sh            # latest run
+bash tests/automated/postmortem.sh <run-dir>
 ```
 
-Environment overrides: `HARNESS_PORT` (default `18080`), `HARNESS_IMAGE` (default
-`portfolio-optimizer:harness`), `HARNESS_PROJECT` (default `portfolio-harness`),
-`RESULTS_CSV`, `STRESS_REQUESTS` (24), `STRESS_CONCURRENCY` (6), `CURL_TIMEOUT` (55 s),
-`HARNESS_USER_API_KEY`, `HARNESS_ADMIN_API_KEY`.
+Environment overrides: `HARNESS_PORT` (18080), `HARNESS_LIMITED_PORT` (18082), `HARNESS_IMAGE`
+(`portfolio-optimizer:harness`), `HARNESS_PROJECT` (`portfolio-harness`), `RESULTS_CSV`,
+`STRESS_REQUESTS` (24), `STRESS_CONCURRENCY` (6), `SOAK_DURATION_S` (8; `0` skips),
+`SOAK_CONCURRENCY` (4), `FUZZ_CASES` (24), `CURL_TIMEOUT` (55 s),
+`HARNESS_USER_API_KEY` / `HARNESS_ADMIN_API_KEY` (external mode / local overrides).
 
 ## What it checks
 
-1. **Provisioning** — builds the Docker image from `Dockerfile`, provisions the `api` service via
-   `tests/automated/compose.yaml` (host port -> container 8000), waits for `/health`.
-2. **Functional** — `/health`, `/ready`, results dataset sample (`risk_level=1.0`,
-   `max_weight=0.15`), binding CVaR caps (`0.015`, `0.013`), tighter `max_weight=0.10`,
-   `application/octet-stream` CSV part content type, quoted/unicode tickers; validates JSON
-   weights against CSV (ticker order, finite values, sum=1, bounds, recomputed CVaR95) and
-   response headers (`X-Request-ID`, `X-Optimization-Objective`, `X-Optimization-Fallback`,
-   `X-CVaR95-Achieved`).
+1. **Provisioning** — builds image, provisions `api` (generous limits) and `api-limited` (global
+   `MAX_CONCURRENT_REQUESTS=1`, per-key rate/quota overrides injected for test keys) via
+   `tests/automated/compose.yaml`, waits for both `/health`.
+2. **Functional** — `/health`, `/ready`, legacy `/optimize-portfolio` and `/v1/optimize-portfolio`
+   sample/binding-CVaR/tighter-weight/octet-stream/quoted-unicode cases, portfolio validation
+   against the CSV (order, finite, sum, bounds, CVaR95), required headers (version, security,
+   rate/quota, request ID, optimization), `/metrics` counters/histogram, and idempotency
+   (replay body equality, `Idempotency-Replayed` false->true, 409 conflict, invalid key 422).
 3. **Adversarial** — non-CSV/double-extension/path-traversal filenames, empty/header-only/
-   incomplete/non-numeric/NaN/±Inf/duplicate-ticker/bad-date/duplicate-date/ragged/invalid-UTF-8
-   CSVs, missing/invalid form fields, infeasible caps/risk, wrong method/JSON body, oversized
-   upload, shell/formula/HTML injection payloads (verifies no host/container marker file),
-   API-key/override policy matrix when keys are available.
-4. **Stress** — `STRESS_REQUESTS` concurrent valid requests via `xargs`/curl; reports
-   statuses, errors, 5xx, 429, wall time and min/p50/p95/max latency. Passes only if no 5xx/curl
-   errors and all responses are 2xx (or 429 if rate limiting is present).
-5. **Cyber assessment** — sensitive paths (`/.env`, `/.git/config`, `/app/main.py`,
-   `/proc/self/environ`), public `/docs`/`/openapi.json`, missing hardening headers, server
-   banner, CORS origin reflection, TRACE/DELETE methods, response/log leakage scan, API key
-   secrecy in logs, `.env` git ignore/tracking hygiene, container non-root UID, `.env` mode 600,
-   container `.env` presence warning (POC cold-start risk), TLS/HTTP warning, rate-limit
-   observation, and anonymous-access warning. Hard failures are reserved for leaks, 5xx,
-   missing auth controls, tracked secrets, root container, etc.; POC design tradeoffs are WARN.
+   incomplete/non-numeric/NaN/±Inf/duplicate/date/ragged/UTF-8 CSVs, missing/invalid form fields,
+   infeasible constraints, wrong method/JSON body, oversized upload (ASGI 413), shell/formula/HTML
+   injection payloads (host/container marker checks), API-key/override policy matrix.
+4. **Fuzz** — deterministic generated CSV mutations (`FUZZ_CASES`) must return JSON 200 or
+   4xx (never 5xx/000/traceback), followed by a health check.
+5. **Stress** — `STRESS_REQUESTS` concurrent valid requests; statuses/errors/5xx/429/wall/latency
+   stats; passes only if no 5xx/curl errors and all responses 2xx (429 allowed only if rate limited).
+6. **Soak** — `SOAK_DURATION_S` sustained traffic across `SOAK_CONCURRENCY` workers; latency/status
+   summary, container memory before/after recorded; passes without 5xx/errors.
+7. **Limits (local limited service)** — per-key token bucket (`RL` key limit 3: 3x200 then 429
+   `rate_limited` + `Retry-After`/headers), per-key daily quota (`QD` key quota 3: 3x200 then 429
+   `quota_exceeded`), and global concurrency throttle (6 overlapping requests with concurrency 1:
+   at least one 200 and one 429 `concurrency_limit`).
+8. **Cyber assessment** — sensitive paths, docs/OpenAPI disabled (WARN if enabled), metrics
+   endpoint exposure warning, missing hardening headers/server banner, CORS, TRACE/DELETE,
+   response/log leak scan, API key secrecy in logs, non-root container, no `.env` in container,
+   no `.env` tracked / `.env` dockerignored / no local `.env` (POC), TLS warning, rate limit
+   verification, anonymous access warning.
 
 ## Artifacts / post-mortem
 
 Each run writes to `tests/automated/logs/run-<UTC timestamp>-<pid>/` (gitignored):
 
-- `report.md` — human-readable report with results table, stress summary, findings, artifact paths
-- `summary.json` — machine-readable counts/results/stress/meta
-- `results.tsv` — one line per check (`status`, `id`, `category`, `name`, `detail`)
-- `harness.log` — full harness console output (never API key values)
-- `responses/<id>.{body,headers,curl.err,meta}` — per-test responses and metadata
-- `payloads/` — generated adversarial/functional CSV payloads (small; no oversized file kept)
-- `stress/raw/` — per-request status/latency/error outputs; `stress-summary.json` at run root
-- `logs/docker-build.log`, `logs/compose-up.log`, `logs/api.log`, `logs/compose-ps.log`,
-  `logs/container-inspect.json` (filtered to safe fields; no env values), `logs/stress.log`,
-  `logs/leak-scan.log`, `logs/report-console.log`, `logs/compose-down.log`
+- `report.md`, `summary.json`, `results.tsv`, `harness.log`
+- `responses/<id>.{body,headers,curl.err,meta}` — per-test responses
+- `payloads/` and `fuzz/payloads/` — generated adversarial/fuzz CSVs; `fuzz/fuzz-results.tsv`
+- `stress/raw/`, `stress-summary.json`; `soak/raw/`, `soak-summary.json`
+- `logs/docker-build.log`, `logs/compose-up.log`, `logs/api.log` (both services),
+  `logs/compose-ps.log`, `logs/container-inspect-api.json`, `logs/container-inspect-api-limited.json`
+  (safe fields only, no env values), `logs/stress.log`, `logs/soak.log`, `logs/leak-scan.log`,
+  `logs/report-console.log`, `logs/compose-down.log`
 
-Exit code is `0` when there are no FAIL results (WARN/SKIP allowed), `1` otherwise.
-`postmortem.sh` prints summary, failed/warn/skip rows, artifacts, API log tail, and cleanup
-commands. If the run used `--keep`, inspect the live stack with:
+Exit code `0` if no FAIL (WARN/SKIP allowed), `1` otherwise. `postmortem.sh` prints summary,
+failures/warnings, artifacts, API log tail, and cleanup commands. With `--keep`:
 
 ```bash
 docker compose -f tests/automated/compose.yaml -p portfolio-harness logs -f api
@@ -90,11 +88,8 @@ docker compose -f tests/automated/compose.yaml -p portfolio-harness down --remov
 
 ## Security notes
 
-- The harness never prints API keys or writes them to logs; local keys are read from `.env` only
-  for request headers. The `.env` file itself is never copied into logs.
-- Adversarial payloads contain inert strings such as `$(touch /tmp/...)`, formula strings, and
-  HTML; marker file creation is checked on host and container and cleaned up.
-- Container logs only contain request metadata (request ID, method/path/status/duration); the
-  harness scans them for secret values and tracebacks.
-- In external mode, container-level checks are SKIP and keys must be supplied via
-  `HARNESS_USER_API_KEY` / `HARNESS_ADMIN_API_KEY` to enable auth/override tests.
+- No `.env` file is used or created; local demo keys are generated in-memory and passed via
+  environment to Compose services; external mode uses supplied environment variables.
+- Harness never prints keys or writes them to logs; container logs contain metadata only.
+- Adversarial/fuzz payloads are inert strings; marker files are checked and cleaned.
+- External mode SKIPs container-only and limited-service checks; container logs unavailable.

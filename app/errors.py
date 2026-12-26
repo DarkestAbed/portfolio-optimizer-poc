@@ -9,10 +9,17 @@ class APIError(Exception):
     status_code: int = 500
     code: str = "internal_error"
 
-    def __init__(self, message: str, *, context: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        context: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.context: dict[str, Any] = dict(context or {})
+        self.headers: dict[str, str] = dict(headers or {})
 
 
 class UnsupportedFileTypeError(APIError):
@@ -133,3 +140,23 @@ class SolverFailureError(APIError):
 class InternalError(APIError):
     status_code = 500
     code = "internal_error"
+
+
+class RateLimitedError(APIError):
+    status_code = 429
+    code = "rate_limited"
+
+
+class QuotaExceededError(APIError):
+    status_code = 429
+    code = "quota_exceeded"
+
+
+class ConcurrencyLimitError(APIError):
+    status_code = 429
+    code = "concurrency_limit"
+
+
+class IdempotencyConflictError(APIError):
+    status_code = 409
+    code = "idempotency_conflict"

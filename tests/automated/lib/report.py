@@ -46,6 +46,13 @@ def main() -> int:
             stress = json.loads(stress_path.read_text())
         except json.JSONDecodeError:
             stress = None
+    soak = None
+    soak_path = log_dir / "soak-summary.json"
+    if soak_path.exists():
+        try:
+            soak = json.loads(soak_path.read_text())
+        except json.JSONDecodeError:
+            soak = None
     fails = counts.get("FAIL", 0)
     summary = {
         "generated_at": datetime.now(UTC).isoformat(),
@@ -61,6 +68,7 @@ def main() -> int:
         "overall": "FAIL" if fails else "PASS",
         "results": results,
         "stress": stress,
+        "soak": soak,
     }
     (log_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
@@ -108,6 +116,23 @@ def main() -> int:
         ]
     else:
         lines.append("- Not run or no stress summary available.")
+    lines += ["", "## Soak test", ""]
+    if soak:
+        lat = soak.get("latency_ms", {})
+        lines += [
+            f"- **OK:** {soak.get('ok')}",
+            f"- **Completed requests:** {soak.get('completed')} "
+            f"(concurrency {soak.get('concurrency')})",
+            f"- **Wall time:** {soak.get('wall_ms')} ms",
+            f"- **Statuses:** `{json.dumps(soak.get('statuses', {}))}`",
+            f"- **Errors:** {soak.get('errors')} | "
+            f"**Server errors:** {soak.get('server_errors')} | "
+            f"**Rate limited:** {soak.get('rate_limited')}",
+            f"- **Latency ms:** min={lat.get('min')} p50={lat.get('p50')} "
+            f"p95={lat.get('p95')} max={lat.get('max')}",
+        ]
+    else:
+        lines.append("- Not run or no soak summary available.")
     lines += ["", "## Cyber / adversarial findings (WARN/FAIL rows)", ""]
     flagged = [r for r in results if r["status"] in {"WARN", "FAIL"}]
     if flagged:
@@ -128,6 +153,8 @@ def main() -> int:
         f"- Container logs (local mode): `{log_dir}/logs/api.log`",
         f"- Container inspect summary: `{log_dir}/logs/container-inspect.json`",
         f"- Stress raw outputs: `{log_dir}/stress/raw/`",
+        f"- Soak raw outputs: `{log_dir}/soak/raw/` (summary: `{log_dir}/soak-summary.json`)",
+        f"- Fuzz payloads/results: `{log_dir}/fuzz/`",
         f"- Post-mortem helper: `bash tests/automated/postmortem.sh {log_dir}`",
         "",
     ]

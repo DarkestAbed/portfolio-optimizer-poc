@@ -5,6 +5,40 @@ services:
       - "${HARNESS_PORT:-18080}:8000"
     environment:
       POLARS_MAX_THREADS: "2"
+      API_KEYS_JSON: ${API_KEYS_JSON:-}
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_REQUESTS: ${API_RATE_LIMIT_REQUESTS:-10000}
+      RATE_LIMIT_WINDOW_S: "60"
+      DAILY_QUOTA_REQUESTS: ${API_DAILY_QUOTA_REQUESTS:-100000}
+      MAX_CONCURRENT_REQUESTS: ${API_MAX_CONCURRENT_REQUESTS:-16}
+      IDEMPOTENCY_TTL_S: "300"
+      IDEMPOTENCY_MAX_ENTRIES: "1000"
+      SHUTDOWN_GRACE_S: "10"
+      DOCS_ENABLED: ${DOCS_ENABLED:-false}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  api-limited:
+    image: ${HARNESS_IMAGE:-portfolio-optimizer:harness}
+    ports:
+      - "${HARNESS_LIMITED_PORT:-18082}:8000"
+    environment:
+      POLARS_MAX_THREADS: "1"
+      API_KEYS_JSON: ${API_KEYS_JSON_LIMITED:-}
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_REQUESTS: "100"
+      RATE_LIMIT_WINDOW_S: "60"
+      DAILY_QUOTA_REQUESTS: "1000"
+      MAX_CONCURRENT_REQUESTS: "1"
+      IDEMPOTENCY_TTL_S: "60"
+      SHUTDOWN_GRACE_S: "5"
+      DOCS_ENABLED: "false"
+      METRICS_ENABLED: "true"
     restart: "no"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]

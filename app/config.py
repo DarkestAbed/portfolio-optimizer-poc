@@ -1,13 +1,10 @@
-"""Configuration, environment loading, and admin override resolution."""
+"""Configuration, environment variables, and admin override resolution."""
 
 from __future__ import annotations
 
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from pathlib import Path
-
-from dotenv import dotenv_values
 
 from app.auth import APIKeyEntry, Principal, parse_api_keys
 from app.errors import (
@@ -24,6 +21,7 @@ class EffectiveSettings:
     max_observations: int = 10_000
     max_cells: int = 1_000_000
     max_upload_bytes: int = 10_485_760
+    max_body_bytes: int = 11_534_336
     request_timeout_s: float = 45.0
     solver_deadline_margin_s: float = 1.0
     cvar_alpha: float = 0.05
@@ -31,6 +29,11 @@ class EffectiveSettings:
     feasibility_tol: float = 1e-6
     dinkelbach_max_iter: int = 20
     dinkelbach_tol: float = 1e-9
+    rate_limit_enabled: bool = True
+    rate_limit_requests: int = 60
+    rate_limit_window_s: float = 60.0
+    daily_quota_requests: int = 2000
+    max_concurrent_requests: int = 8
 
 
 @dataclass(frozen=True)
@@ -55,7 +58,6 @@ class OverrideFields:
 
 @dataclass(frozen=True)
 class Settings:
-    env_file: str = ".env"
     default_min_observations: int = 60
     default_max_assets: int = 500
     default_max_observations: int = 10_000
@@ -65,18 +67,24 @@ class Settings:
     hard_max_observations: int = 100_000
     hard_max_cells: int = 10_000_000
     max_upload_bytes: int = 10_485_760
+    max_body_bytes: int = 11_534_336
     request_timeout_s: float = 45.0
     solver_deadline_margin_s: float = 1.0
+    rate_limit_enabled: bool = True
+    rate_limit_requests: int = 60
+    rate_limit_window_s: float = 60.0
+    daily_quota_requests: int = 2000
+    max_concurrent_requests: int = 8
+    idempotency_ttl_s: float = 300.0
+    idempotency_max_entries: int = 1000
+    shutdown_grace_s: float = 10.0
+    docs_enabled: bool = False
+    metrics_enabled: bool = True
     api_keys: Mapping[str, APIKeyEntry] = field(default_factory=dict)
 
     @classmethod
-    def from_env(cls, env_file: str | None = None) -> Settings:
-        path = env_file or os.environ.get("ENV_FILE", ".env")
-        values: dict[str, str] = {}
-        if path and Path(path).exists():
-            file_values = dotenv_values(path)
-            values.update({k: v for k, v in file_values.items() if v is not None})
-        values.update(os.environ)
+    def from_env(cls) -> Settings:
+        values = os.environ
 
         def get_int(name: str, default: int) -> int:
             raw = values.get(name)
@@ -96,8 +104,18 @@ class Settings:
             except ValueError as exc:
                 raise ValueError(f"{name} must be a number") from exc
 
+        def get_bool(name: str, default: bool) -> bool:
+            raw = values.get(name)
+            if raw is None or raw == "":
+                return default
+            lowered = raw.strip().lower()
+            if lowered in {"1", "true", "yes", "on"}:
+                return True
+            if lowered in {"0", "false", "no", "off"}:
+                return False
+            raise ValueError(f"{name} must be a boolean")
+
         return cls(
-            env_file=path,
             default_min_observations=get_int("DEFAULT_MIN_OBSERVATIONS", 60),
             default_max_assets=get_int("DEFAULT_MAX_ASSETS", 500),
             default_max_observations=get_int("DEFAULT_MAX_OBSERVATIONS", 10_000),
@@ -107,8 +125,19 @@ class Settings:
             hard_max_observations=get_int("HARD_MAX_OBSERVATIONS", 100_000),
             hard_max_cells=get_int("HARD_MAX_CELLS", 10_000_000),
             max_upload_bytes=get_int("MAX_UPLOAD_BYTES", 10_485_760),
+            max_body_bytes=get_int("MAX_BODY_BYTES", 11_534_336),
             request_timeout_s=get_float("REQUEST_TIMEOUT_S", 45.0),
             solver_deadline_margin_s=get_float("SOLVER_DEADLINE_MARGIN_S", 1.0),
+            rate_limit_enabled=get_bool("RATE_LIMIT_ENABLED", True),
+            rate_limit_requests=get_int("RATE_LIMIT_REQUESTS", 60),
+            rate_limit_window_s=get_float("RATE_LIMIT_WINDOW_S", 60.0),
+            daily_quota_requests=get_int("DAILY_QUOTA_REQUESTS", 2000),
+            max_concurrent_requests=get_int("MAX_CONCURRENT_REQUESTS", 8),
+            idempotency_ttl_s=get_float("IDEMPOTENCY_TTL_S", 300.0),
+            idempotency_max_entries=get_int("IDEMPOTENCY_MAX_ENTRIES", 1000),
+            shutdown_grace_s=get_float("SHUTDOWN_GRACE_S", 10.0),
+            docs_enabled=get_bool("DOCS_ENABLED", False),
+            metrics_enabled=get_bool("METRICS_ENABLED", True),
             api_keys=parse_api_keys(values.get("API_KEYS_JSON")),
         )
 
@@ -128,8 +157,14 @@ def resolve_effective_settings(
         max_observations=base.default_max_observations,
         max_cells=base.default_max_cells,
         max_upload_bytes=base.max_upload_bytes,
+        max_body_bytes=base.max_body_bytes,
         request_timeout_s=base.request_timeout_s,
         solver_deadline_margin_s=base.solver_deadline_margin_s,
+        rate_limit_enabled=base.rate_limit_enabled,
+        rate_limit_requests=base.rate_limit_requests,
+        rate_limit_window_s=base.rate_limit_window_s,
+        daily_quota_requests=base.daily_quota_requests,
+        max_concurrent_requests=base.max_concurrent_requests,
     )
 
     if overrides is None or overrides.is_empty:

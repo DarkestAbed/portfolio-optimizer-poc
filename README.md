@@ -74,6 +74,28 @@ curl -sS -X POST "$SERVICE_URL/v1/optimize-portfolio" \
 - **Why:** coherent tail risk without covariance estimation error, deterministic convex LPs, tail-risk-adjusted allocation, low footprint (Polars/NumPy/SciPy), and robust out-of-sample behavior vs max-return under cap.
 - **Limitations:** historical CVaR is not a forecast; expected returns are noisy sample means; single-period, long-only, no costs/taxes/turnover/benchmark risk. Full model card: [Model governance](docs/model-governance/2026-12-25-cvar-portfolio-model-governance.md).
 
+### How `risk_level` behaves
+
+`risk_level` is a **ceiling, not a target**. The optimizer picks the portfolio with the best expected return / CVaR95 ratio among all portfolios with `CVaR95 <= risk_level` and every weight `<= max_weight`. This gives three cases:
+
+1. **Below the minimum achievable risk → `422 infeasible_risk_level`.** No allowed portfolio has CVaR95 that low for the given `max_weight`. The error's `context.min_cvar` gives the smallest `risk_level` that would work.
+2. **Between that minimum and the CVaR95 of the best-ratio portfolio → the cap binds.** The returned portfolio has CVaR95 exactly equal to `risk_level` (see the `X-CVaR95-Achieved` header). Lowering `risk_level` moves weight toward more defensive assets.
+3. **Above the CVaR95 of the best-ratio portfolio → the cap has no effect.** Raising `risk_level` further returns **the same portfolio**. It does not move into a riskier, higher-return allocation, because the objective is risk-adjusted return, not raw return. `risk_level=1.0` (a 100% average daily tail loss) therefore means "no cap".
+
+Measured with the sample `returns.csv` and `max_weight=0.15`:
+
+| `risk_level` | Result | Achieved CVaR95 |
+|---|---|---|
+| `1.0`, `0.02`, `0.0132` | Identical portfolio: cap not binding | 0.01314 |
+| `0.013` | Cap binds: QQQM 0.062 → 0.045, FLCH 0.038 → 0.055 | 0.01300 |
+| `0.0128` | QQQM drops out, XLY enters (0.026), FLCH 0.074 | 0.01280 |
+| `0.0126` | FLCH 0.109, VUG 0.141 | 0.01260 |
+| `0.0125` | `422 infeasible_risk_level`, `min_cvar = 0.012557` | — |
+
+`max_weight` moves both thresholds. With `max_weight=1.0` the best-ratio portfolio (mostly BIL and IAUM) has a CVaR95 of only 0.00838, so any `risk_level >= 0.00838` returns it unchanged, while `risk_level=0.008` binds and is still feasible.
+
+**Why this design:** maximizing the ratio gives a single well-defined, risk-efficient optimum, and the cap acts as a hard risk limit on top of it. If a client should instead *spend* its whole risk budget (a higher `risk_level` always giving a riskier, higher-expected-return portfolio), the objective becomes "maximize expected return subject to `CVaR95 <= risk_level`". That LP is already implemented (`solve_max_return`, used today as the first fallback), so switching is a small change.
+
 ---
 
 ## 3. CSV contract
@@ -93,7 +115,7 @@ Strict Polars parser (`has_header=True` everywhere):
 
 **Primary:** `POST /v1/optimize-portfolio` — **Legacy alias:** `POST /optimize-portfolio` (deprecated). Every response has `X-API-Version: v1`.
 
-- **Form fields:** `file` (CSV), `risk_level` (`0 < x <= 1.0`, daily CVaR95 loss fraction), `max_weight` (`0 < x <= 1.0`); optional admin-only `min_observations`, `max_assets`, `max_observations`, `max_cells`.
+- **Form fields:** `file` (CSV), `risk_level` (`0 < x <= 1.0`, daily CVaR95 loss fraction; a ceiling, not a target, see [§2](#how-risk_level-behaves)), `max_weight` (`0 < x <= 1.0`); optional admin-only `min_observations`, `max_assets`, `max_observations`, `max_cells`.
 - **Normal 200 body:** `{"optimal_portfolio": {"TICKER": weight, ...}}` (all tickers in header order, zeros included, finite floats, no rounding).
 - **Fallback 200:** same body plus top-level `fallback` object (`used`, `reason`, `objective`, `message`, `achieved_cvar`, `risk_level`); signalled in `X-Optimization-Fallback` too.
 - **Headers:** `X-Request-ID`, `X-API-Version`, `X-Optimization-Objective`, `X-Optimization-Fallback`, `X-CVaR95-Achieved`, rate/quota headers, security headers, optional `Idempotency-Key`/`Idempotency-Replayed`, `Retry-After` on 429.
@@ -234,7 +256,7 @@ Covers strict CSV/error classes/injection, CVaR reference math, LP/Dinkelbach/fa
 
 ### Test harness
 
-Bash harness in [`tests/automated/`](tests/automated/README.md): builds image, provisions `api` + `api-limited` via Compose, executes CURL functional/adversarial/idempotency/rate-limit/quota/concurrency checks against the results dataset, deterministic fuzz, stress, soak, and cyber assessment; saves reports/logs for post-mortem.
+Bash harness in [`tests/automated/`](tests/automated/README.md): builds image, provisions `api` + `api-limited` via Compose, executes CURL functional/adversarial/idempotency/rate-limit/quota/concurrency checks against the returns dataset, deterministic fuzz, stress, soak, and cyber assessment; saves reports/logs for post-mortem.
 
 ```bash
 bash tests/automated/harness.sh                     # full local build/compose/run/teardown
@@ -296,7 +318,7 @@ All portable deployments rely on the same image; enforce TLS, edge rate limiting
 - [Research report v3](docs/research/20261225-portfolio-optimization-techniques-v3.md) ([v2](docs/research/20261225-portfolio-optimization-techniques-v2.md), [v1](docs/research/20261225-portfolio-optimization-techniques.md)) — CVaR/Polars/benchmarks.
 - [Design specification](docs/superpowers/specs/2026-12-25-portfolio-optimization-service-design.md) and [implementation plan](docs/superpowers/plans/2026-12-25-portfolio-optimization-service.md).
 - [Automated test harness](tests/automated/README.md) — fuzz, soak, stress, cyber, post-mortem.
-- [License](LICENSE.md) — MIT + NO CLAUDE LICENSE (MITNC-1.1).
+- [License](LICENSE.md) — MIT + No Capture License (MITNC-1.1).
 - [README en Español](README.es.md).
 
 ---
@@ -318,4 +340,4 @@ All portable deployments rely on the same image; enforce TLS, edge rate limiting
 
 ## 14. License
 
-This project is licensed under the **MIT + NO CLAUDE LICENSE (MITNC-1.1)** — see [LICENSE.md](LICENSE.md) and <https://github.com/the-shop/mitnc>. MIT-style rights for non-Excluded Parties; **NC means No Capture, not NonCommercial** — commercial use, forks, and resale are allowed for non-Excluded Parties; certain AI labs matching the Excluded Party conduct lose the grant. Read the full text in [LICENSE.md](LICENSE.md).
+This project is licensed under the **MIT + No Capture License (MITNC-1.1)** — see [LICENSE.md](LICENSE.md) and <https://github.com/the-shop/mitnc>. MIT-style rights for non-Excluded Parties; **NC means No Capture, not NonCommercial** — commercial use, forks, and resale are allowed for non-Excluded Parties; certain AI labs matching the Excluded Party conduct lose the grant. Read the full text in [LICENSE.md](LICENSE.md).

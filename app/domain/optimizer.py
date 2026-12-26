@@ -11,8 +11,9 @@ from scipy import sparse
 from scipy.optimize import linprog
 
 from app.config import EffectiveSettings
-from app.domain.cvar import empirical_cvar
+from app.domain.cvar import empirical_cvar, post_check_weights
 from app.errors import (
+    DegenerateReturnsError,
     InfeasibleMaxWeightError,
     InfeasibleRiskLevelError,
     RequestTimeoutError,
@@ -193,3 +194,102 @@ def solve_max_return(
     weights = np.clip(result.x[:n_assets], 0.0, None)
     cvar = empirical_cvar(r, weights, alpha)
     return weights, cvar
+
+
+
+@dataclass(frozen=True)
+class FallbackInfo:
+    reason: str
+    objective: str
+    message: str
+
+
+@dataclass(frozen=True)
+class OptimizationOutcome:
+    weights: list[float]
+    objective: str
+    achieved_cvar: float
+    min_cvar: float
+    iterations: int
+    solver_status: int
+    fallback: FallbackInfo | None
+
+
+def optimize_portfolio(
+    returns: np.ndarray,
+    risk_level: float,
+    max_weight: float,
+    settings: EffectiveSettings,
+    deadline: float,
+    *,
+    solver: LPsolver = solve_lp,
+) -> OptimizationOutcome:
+    r = np.asarray(returns, dtype=float)
+    n_obs, n_assets = r.shape
+    if n_assets * max_weight < 1.0 - settings.feasibility_tol:
+        raise InfeasibleMaxWeightError(
+            f"max_weight must be at least 1/N = {1.0 / n_assets:.6f}",
+            context={"required_min_max_weight": 1.0 / n_assets},
+        )
+
+    w_min, min_cvar = solve_min_cvar(r, max_weight, settings, deadline, solver=solver)
+    if min_cvar > risk_level + settings.feasibility_tol:
+        raise InfeasibleRiskLevelError(
+            f"risk_level {risk_level} is below the minimum achievable CVaR95 {min_cvar} "
+            f"for max_weight={max_weight}",
+            context={"min_cvar": float(min_cvar), "risk_level": float(risk_level)},
+        )
+    if min_cvar <= settings.zero_eps:
+        raise DegenerateReturnsError("minimum achievable CVaR95 is zero or negative")
+
+    w_max, cvar_max = solve_max_return(
+        r, risk_level, max_weight, settings, deadline, solver=solver
+    )
+    mu = r.mean(axis=0)
+    if cvar_max > settings.zero_eps:
+        k = float(mu @ w_max / cvar_max)
+    else:
+        k = float(mu @ w_min / min_cvar)
+
+    alpha = settings.cvar_alpha
+    a_ub_base, a_eq = build_cvar_lp(r, alpha)
+    a_ub = add_risk_constraint(a_ub_base, alpha, n_obs)
+    nvar = n_assets + 1 + n_obs
+    bounds = _bounds(n_assets, n_obs, max_weight)
+    b_ub = np.zeros(n_obs + 1)
+    b_ub[n_obs] = float(risk_level)
+    b_eq = np.array([1.0])
+
+    for iteration in range(1, settings.dinkelbach_max_iter + 1):
+        c = np.concatenate([-mu, [k], np.full(n_obs, k / (alpha * n_obs))])
+        result = _run_lp(c, a_ub, b_ub, a_eq, b_eq, bounds, deadline, settings, solver)
+        if result.status == 1:
+            raise RequestTimeoutError("Request exceeded the 45-second processing limit")
+        if result.status != 0 or result.x is None or result.x.size != nvar:
+            raise SolverFailureError(f"CVaR-ratio LP failed: {result.message}")
+        candidate = np.clip(result.x[:n_assets], 0.0, None)
+        cvar_candidate = empirical_cvar(r, candidate, alpha)
+        if cvar_candidate <= settings.zero_eps:
+            raise SolverFailureError("CVaR-ratio LP produced a zero-CVaR portfolio")
+        k_new = float(mu @ candidate / cvar_candidate)
+        if abs(k_new - k) <= settings.dinkelbach_tol:
+            weights, cvar = post_check_weights(
+                r,
+                candidate,
+                risk_level,
+                max_weight,
+                alpha=alpha,
+                tol=settings.feasibility_tol,
+            )
+            return OptimizationOutcome(
+                weights=[float(x) for x in weights],
+                objective="cvar_ratio",
+                achieved_cvar=float(cvar),
+                min_cvar=float(min_cvar),
+                iterations=iteration,
+                solver_status=0,
+                fallback=None,
+            )
+        k = k_new
+
+    raise SolverFailureError("Dinkelbach iteration limit reached")

@@ -6,11 +6,11 @@ import time
 
 import anyio
 import polars as pl
-from fastapi import APIRouter, File, Form, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, Header, Request, Response, UploadFile
 
 from app.api.schemas import OptimizePortfolioResponse
-from app.auth import ANONYMOUS
-from app.config import EffectiveSettings, Settings, resolve_effective_settings
+from app.auth import Principal, resolve_principal
+from app.config import EffectiveSettings, OverrideFields, Settings, resolve_effective_settings
 from app.domain.csv_parser import parse_returns_csv
 from app.domain.optimizer import OptimizationOutcome, optimize_portfolio
 from app.errors import FileTooLargeError, UnsupportedFileTypeError
@@ -59,9 +59,23 @@ async def optimize_portfolio_endpoint(
     file: UploadFile = File(...),
     risk_level: float = Form(..., gt=0, le=1.0),
     max_weight: float = Form(..., gt=0, le=1.0),
+    min_observations: int | None = Form(None),
+    max_assets: int | None = Form(None),
+    max_observations: int | None = Form(None),
+    max_cells: int | None = Form(None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ) -> OptimizePortfolioResponse:
     settings: Settings = request.app.state.settings
-    effective = resolve_effective_settings(settings, ANONYMOUS, None)
+    principal: Principal = resolve_principal(x_api_key, settings.api_keys)
+    overrides = OverrideFields(
+        min_observations=min_observations,
+        max_assets=max_assets,
+        max_observations=max_observations,
+        max_cells=max_cells,
+    )
+    effective = resolve_effective_settings(
+        settings, principal, None if overrides.is_empty else overrides
+    )
     deadline = time.monotonic() + effective.request_timeout_s
 
     _validate_filename(file.filename)

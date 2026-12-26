@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
-from app.auth import ANONYMOUS, APIKeyEntry, Principal, parse_api_keys
+from app.auth import APIKeyEntry, Principal, parse_api_keys
 from app.errors import (
     AdminKeyRequiredError,
     OverrideLimitExceededError,
@@ -70,7 +70,7 @@ class Settings:
     api_keys: Mapping[str, APIKeyEntry] = field(default_factory=dict)
 
     @classmethod
-    def from_env(cls, env_file: str | None = None) -> "Settings":
+    def from_env(cls, env_file: str | None = None) -> Settings:
         path = env_file or os.environ.get("ENV_FILE", ".env")
         values: dict[str, str] = {}
         if path and Path(path).exists():

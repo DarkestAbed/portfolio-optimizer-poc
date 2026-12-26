@@ -13,7 +13,6 @@ from scipy.optimize import linprog
 from app.config import EffectiveSettings
 from app.domain.cvar import empirical_cvar, post_check_weights
 from app.errors import (
-    DegenerateReturnsError,
     InfeasibleMaxWeightError,
     InfeasibleRiskLevelError,
     RequestTimeoutError,
@@ -107,7 +106,9 @@ def _remaining_time(deadline: float, settings: EffectiveSettings) -> float:
     return remaining
 
 
-def _bounds(n_assets: int, n_obs: int, max_weight: float) -> list[tuple[float | None, float | None]]:
+def _bounds(
+    n_assets: int, n_obs: int, max_weight: float
+) -> list[tuple[float | None, float | None]]:
     return [(0.0, float(max_weight))] * n_assets + [(None, None)] + [(0.0, None)] * n_obs
 
 
@@ -139,9 +140,7 @@ def solve_min_cvar(
     alpha = settings.cvar_alpha
     a_ub, a_eq = build_cvar_lp(r, alpha)
     nvar = n_assets + 1 + n_obs
-    c = np.concatenate(
-        [np.zeros(n_assets), [1.0], np.full(n_obs, 1.0 / (alpha * n_obs))]
-    )
+    c = np.concatenate([np.zeros(n_assets), [1.0], np.full(n_obs, 1.0 / (alpha * n_obs))])
     b_ub = np.zeros(n_obs)
     b_eq = np.array([1.0])
     bounds = _bounds(n_assets, n_obs, max_weight)
@@ -196,7 +195,6 @@ def solve_max_return(
     return weights, cvar
 
 
-
 @dataclass(frozen=True)
 class FallbackInfo:
     reason: str
@@ -217,11 +215,13 @@ class OptimizationOutcome:
 
 DEGENERATE_MESSAGE = (
     "CVaR95 ratio is undefined because the minimum achievable CVaR95 is zero or negative. "
-    "Returned the maximum expected-return portfolio that satisfies the CVaR95 budget and weight limits."
+    "Returned the maximum expected-return portfolio that satisfies the CVaR95 "
+    "budget and weight limits."
 )
 MAX_ITER_MESSAGE = (
     "The CVaR95-ratio optimization reached its iteration limit. "
-    "Returned the maximum expected-return portfolio that satisfies the CVaR95 budget and weight limits."
+    "Returned the maximum expected-return portfolio that satisfies the CVaR95 "
+    "budget and weight limits."
 )
 SOLVER_ERROR_MESSAGE = (
     "The primary optimization did not complete. "
@@ -294,7 +294,7 @@ def optimize_portfolio(
         )
     except RequestTimeoutError:
         raise
-    except (SolverFailureError, InfeasibleRiskLevelError):
+    except SolverFailureError, InfeasibleRiskLevelError:
         w_max = None
         cvar_max = None
 
@@ -395,9 +395,7 @@ def optimize_portfolio(
                 min_cvar=float(min_cvar),
                 iterations=iterations_done,
                 solver_status=last_status,
-                fallback=FallbackInfo(
-                    trigger, "max_return_cvar_cap", _trigger_message(trigger)
-                ),
+                fallback=FallbackInfo(trigger, "max_return_cvar_cap", _trigger_message(trigger)),
             )
 
     checked = _postcheck_or_none(r, w_min, risk_level, max_weight, settings)

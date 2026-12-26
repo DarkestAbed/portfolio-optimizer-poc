@@ -108,7 +108,7 @@ def parse_returns_csv(raw: bytes, settings: EffectiveSettings) -> ReturnsData:
         )
 
     nulls = df.null_count().row(0)
-    bad = {c: int(n) for c, n in zip(df.columns, nulls) if n > 0}
+    bad = {c: int(n) for c, n in zip(df.columns, nulls, strict=True) if n > 0}
     if bad:
         raise IncompleteDataError("CSV contains empty/missing cells", context={"columns": bad})
     for c in df.columns:
@@ -134,7 +134,9 @@ def parse_returns_csv(raw: bytes, settings: EffectiveSettings) -> ReturnsData:
             bad_numeric[ticker] = null_count
             continue
         if not bool(casted.is_finite().all()):
-            bad_df = pl.DataFrame({"date": df["date"], "v": casted}).filter(~pl.col("v").is_finite())
+            bad_df = pl.DataFrame({"date": df["date"], "v": casted}).filter(
+                ~pl.col("v").is_finite()
+            )
             for row in bad_df.iter_rows(named=True):
                 val = row["v"]
                 if isinstance(val, float) and math.isnan(val):
@@ -143,9 +145,7 @@ def parse_returns_csv(raw: bytes, settings: EffectiveSettings) -> ReturnsData:
                     kind = "Infinity"
                 else:
                     kind = "-Infinity"
-                violations.append(
-                    {"ticker": ticker, "date": str(row["date"]), "kind": kind}
-                )
+                violations.append({"ticker": ticker, "date": str(row["date"]), "kind": kind})
 
     if bad_numeric:
         raise InvalidNumericError(

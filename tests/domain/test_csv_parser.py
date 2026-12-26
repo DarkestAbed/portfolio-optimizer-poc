@@ -6,7 +6,18 @@ import pytest
 
 from app.config import EffectiveSettings
 from app.domain.csv_parser import parse_returns_csv
-from app.errors import BlankTickerError, EmptyFileError, InsufficientDataError
+from app.errors import (
+    BlankTickerError,
+    DuplicateTickerError,
+    EmptyFileError,
+    IncompleteDataError,
+    InsufficientDataError,
+    InvalidDateError,
+    InvalidNumericError,
+    LimitExceededError,
+    MalformedCSVError,
+    NonFiniteValueError,
+)
 
 
 def test_sample_csv_parses_with_header_as_tickers():
@@ -29,7 +40,9 @@ def test_blank_first_header_cell_is_date_column_not_ticker():
 
 
 def test_whitespace_bom_crlf_blank_return_row_and_unsorted_dates_accepted():
-    raw = "\ufeff Date , A , B \r\n,,\r\n 2024-01-02 , 0.3 , 0.4 \r\n 2024-01-01 , 0.1 , 0.2 \r\n".encode()
+    raw = (
+        "\ufeff Date , A , B \r\n,,\r\n 2024-01-02 , 0.3 , 0.4 \r\n 2024-01-01 , 0.1 , 0.2 \r\n"
+    ).encode()
     data = parse_returns_csv(raw, EffectiveSettings(min_observations=2))
     assert data.tickers == ["A", "B"]
     assert data.dates == [date(2024, 1, 1), date(2024, 1, 2)]
@@ -54,28 +67,20 @@ def test_garbage_raises_blank_ticker_error():
     assert exc.value.code == "blank_ticker"
 
 
-from app.errors import (
-    DuplicateTickerError,
-    IncompleteDataError,
-    InvalidDateError,
-    InvalidNumericError,
-    LimitExceededError,
-    MalformedCSVError,
-    NonFiniteValueError,
-)
-
-
 def _small():
     return EffectiveSettings(min_observations=2)
 
 
-@pytest.mark.parametrize("raw", [
-    b"date,A,A\n2024-01-01,0.1,0.2\n2024-01-02,0.1,0.2\n",
-    b"date,A,A,A\n2024-01-01,0.1,0.2,0.3\n2024-01-02,0.1,0.2,0.3\n",
-    b"date, A ,A\n2024-01-01,0.1,0.2\n2024-01-02,0.1,0.2\n",
-    b"date,A_duplicated_0,A,A\n2024-01-01,0.1,0.2,0.3\n",
-    b"date,A_duplicated_0,B\n2024-01-01,0.1,0.2\n2024-01-02,0.1,0.2\n",
-])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"date,A,A\n2024-01-01,0.1,0.2\n2024-01-02,0.1,0.2\n",
+        b"date,A,A,A\n2024-01-01,0.1,0.2,0.3\n2024-01-02,0.1,0.2,0.3\n",
+        b"date, A ,A\n2024-01-01,0.1,0.2\n2024-01-02,0.1,0.2\n",
+        b"date,A_duplicated_0,A,A\n2024-01-01,0.1,0.2,0.3\n",
+        b"date,A_duplicated_0,B\n2024-01-01,0.1,0.2\n2024-01-02,0.1,0.2\n",
+    ],
+)
 def test_duplicate_or_reserved_tickers_rejected(raw):
     with pytest.raises(DuplicateTickerError) as exc:
         parse_returns_csv(raw, _small())
@@ -110,7 +115,9 @@ def test_invalid_numeric_reports_columns():
     assert exc.value.context == {"columns": {"B": 1}}
 
 
-@pytest.mark.parametrize("literal,kind", [(b"NaN", "NaN"), (b"inf", "Infinity"), (b"-inf", "-Infinity")])
+@pytest.mark.parametrize(
+    "literal,kind", [(b"NaN", "NaN"), (b"inf", "Infinity"), (b"-inf", "-Infinity")]
+)
 def test_non_finite_value_alerts_with_ticker_date_and_kind(literal, kind):
     raw = b"date,A,B\n2024-01-01,0.1," + literal + b"\n2024-01-02,0.1,0.2\n"
     with pytest.raises(NonFiniteValueError) as exc:
@@ -119,9 +126,7 @@ def test_non_finite_value_alerts_with_ticker_date_and_kind(literal, kind):
     assert kind in exc.value.message
     assert "ticker 'B'" in exc.value.message
     assert "date '2024-01-01'" in exc.value.message
-    assert exc.value.context["violations"] == [
-        {"ticker": "B", "date": "2024-01-01", "kind": kind}
-    ]
+    assert exc.value.context["violations"] == [{"ticker": "B", "date": "2024-01-01", "kind": kind}]
     assert exc.value.context["total_violations"] == 1
 
 
@@ -134,10 +139,13 @@ def test_non_finite_violations_are_capped():
     assert exc.value.context["total_violations"] == 24
 
 
-@pytest.mark.parametrize("raw", [
-    b"date,A,B\nnot-a-date,0.1,0.2\n2024-01-02,0.1,0.2\n",
-    b"date,A,B\n2024-01-01,0.1,0.2\n2024-01-01,0.1,0.2\n",
-])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"date,A,B\nnot-a-date,0.1,0.2\n2024-01-02,0.1,0.2\n",
+        b"date,A,B\n2024-01-01,0.1,0.2\n2024-01-01,0.1,0.2\n",
+    ],
+)
 def test_invalid_or_duplicate_dates_rejected(raw):
     with pytest.raises(InvalidDateError) as exc:
         parse_returns_csv(raw, _small())

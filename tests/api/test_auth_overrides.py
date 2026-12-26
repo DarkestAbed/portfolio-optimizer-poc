@@ -1,6 +1,8 @@
 import json
+from dataclasses import replace
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.auth import APIKeyEntry, Principal, parse_api_keys, resolve_principal
 from app.config import OverrideFields, Settings, resolve_effective_settings
@@ -10,28 +12,39 @@ from app.errors import (
     OverrideValidationError,
     UnauthorizedError,
 )
+from app.main import create_app
 
 
 def test_parse_api_keys_empty_and_valid():
     assert parse_api_keys(None) == {}
     assert parse_api_keys("") == {}
-    raw = json.dumps({
-        "user-secret": {"id": "u1", "role": "user", "features": []},
-        "admin-secret": {"id": "a1", "role": "admin", "features": ["admin_overrides"]},
-    })
+    raw = json.dumps(
+        {
+            "user-secret": {"id": "u1", "role": "user", "features": []},
+            "admin-secret": {"id": "a1", "role": "admin", "features": ["admin_overrides"]},
+        }
+    )
     keys = parse_api_keys(raw)
     assert keys["admin-secret"] == APIKeyEntry("a1", "admin", frozenset({"admin_overrides"}))
     assert keys["user-secret"].features == frozenset()
 
 
-@pytest.mark.parametrize("raw", [
-    "not-json",
-    json.dumps({"k": {"id": "u1", "role": "root", "features": []}}),
-    json.dumps({"k": {"id": "u1", "role": "user", "features": ["unknown"]}}),
-    json.dumps({"k": {"id": "a1", "role": "admin", "features": []}}),
-    json.dumps({"k": {"id": "u1", "role": "user", "features": ["admin_overrides"]}}),
-    json.dumps({"k1": {"id": "dup", "role": "user", "features": []}, "k2": {"id": "dup", "role": "user", "features": []}}),
-])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not-json",
+        json.dumps({"k": {"id": "u1", "role": "root", "features": []}}),
+        json.dumps({"k": {"id": "u1", "role": "user", "features": ["unknown"]}}),
+        json.dumps({"k": {"id": "a1", "role": "admin", "features": []}}),
+        json.dumps({"k": {"id": "u1", "role": "user", "features": ["admin_overrides"]}}),
+        json.dumps(
+            {
+                "k1": {"id": "dup", "role": "user", "features": []},
+                "k2": {"id": "dup", "role": "user", "features": []},
+            }
+        ),
+    ],
+)
 def test_parse_api_keys_rejects_invalid_config(raw):
     with pytest.raises(ValueError):
         parse_api_keys(raw)
@@ -53,7 +66,9 @@ def test_resolve_principal_policies():
 
 def test_settings_from_env_reads_dotenv_and_env_precedence(tmp_path, monkeypatch):
     dotenv = tmp_path / ".env"
-    dotenv.write_text('DEFAULT_MIN_OBSERVATIONS=5\nREQUEST_TIMEOUT_S=10\nAPI_KEYS_JSON={"k":{"id":"u1","role":"user","features":[]}}\n')
+    dotenv.write_text(
+        'DEFAULT_MIN_OBSERVATIONS=5\nREQUEST_TIMEOUT_S=10\nAPI_KEYS_JSON={"k":{"id":"u1","role":"user","features":[]}}\n'
+    )
     monkeypatch.setenv("ENV_FILE", str(dotenv))
     monkeypatch.delenv("DEFAULT_MIN_OBSERVATIONS", raising=False)
     monkeypatch.delenv("REQUEST_TIMEOUT_S", raising=False)
@@ -72,7 +87,9 @@ def test_resolve_effective_settings_overrides_and_bounds():
     user = Principal("user", frozenset(), "u1")
     default = resolve_effective_settings(base, user, None)
     assert default.min_observations == 60 and default.max_assets == 500
-    eff = resolve_effective_settings(base, admin, OverrideFields(min_observations=10, max_assets=100))
+    eff = resolve_effective_settings(
+        base, admin, OverrideFields(min_observations=10, max_assets=100)
+    )
     assert eff.min_observations == 10 and eff.max_assets == 100
     with pytest.raises(AdminKeyRequiredError):
         resolve_effective_settings(base, user, OverrideFields(min_observations=10))
@@ -81,21 +98,17 @@ def test_resolve_effective_settings_overrides_and_bounds():
     with pytest.raises(OverrideLimitExceededError):
         resolve_effective_settings(base, admin, OverrideFields(max_assets=9999))
     with pytest.raises(OverrideValidationError):
-        resolve_effective_settings(base, admin, OverrideFields(min_observations=100, max_observations=50))
+        resolve_effective_settings(
+            base, admin, OverrideFields(min_observations=100, max_observations=50)
+        )
 
 
-from dataclasses import replace
-
-from fastapi.testclient import TestClient
-
-from app.auth import parse_api_keys
-from app.config import Settings
-from app.main import create_app
-
-KEYS_JSON = json.dumps({
-    "user-secret-key": {"id": "u1", "role": "user", "features": []},
-    "admin-secret-key": {"id": "a1", "role": "admin", "features": ["admin_overrides"]},
-})
+KEYS_JSON = json.dumps(
+    {
+        "user-secret-key": {"id": "u1", "role": "user", "features": []},
+        "admin-secret-key": {"id": "a1", "role": "admin", "features": ["admin_overrides"]},
+    }
+)
 
 
 def make_client(keys_json=KEYS_JSON, **overrides):
@@ -111,7 +124,8 @@ def small_csv(n_assets=2, n_rows=5):
     ]
     head = "date," + ",".join(f"A{i}" for i in range(n_assets))
     rows = [
-        f"2024-01-{i+1:02d}," + ",".join(f"{patterns[j % len(patterns)][i]:.6f}" for j in range(n_assets))
+        f"2024-01-{i + 1:02d},"
+        + ",".join(f"{patterns[j % len(patterns)][i]:.6f}" for j in range(n_assets))
         for i in range(n_rows)
     ]
     return ("\n".join([head] + rows) + "\n").encode()
@@ -186,9 +200,15 @@ def test_admin_override_max_assets_and_limits_errors():
     assert detail["context"]["limit_name"] == "max_assets"
     assert post(c, raw, key="admin-secret-key", max_assets=3).status_code == 200
     over_hard = post(c, raw, key="admin-secret-key", max_assets=99999)
-    assert over_hard.status_code == 422 and over_hard.json()["detail"]["code"] == "override_limit_exceeded"
+    assert (
+        over_hard.status_code == 422
+        and over_hard.json()["detail"]["code"] == "override_limit_exceeded"
+    )
     inconsistent = post(c, raw, key="admin-secret-key", min_observations=50, max_observations=10)
-    assert inconsistent.status_code == 422 and inconsistent.json()["detail"]["code"] == "invalid_override"
+    assert (
+        inconsistent.status_code == 422
+        and inconsistent.json()["detail"]["code"] == "invalid_override"
+    )
     bad_type = post(c, raw, key="admin-secret-key", min_observations="abc")
     assert bad_type.status_code == 422 and bad_type.json()["detail"]["code"] == "validation_error"
 

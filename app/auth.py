@@ -69,9 +69,7 @@ def parse_api_keys(raw: str | None) -> dict[str, APIKeyEntry]:
     return entries
 
 
-def resolve_principal(
-    api_key: str | None, api_keys: Mapping[str, APIKeyEntry]
-) -> Principal:
+def resolve_principal(api_key: str | None, api_keys: Mapping[str, APIKeyEntry]) -> Principal:
     if api_key is None or not api_keys:
         return ANONYMOUS
     for secret, entry in api_keys.items():

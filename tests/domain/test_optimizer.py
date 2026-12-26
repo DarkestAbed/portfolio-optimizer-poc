@@ -1,4 +1,5 @@
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -6,10 +7,14 @@ import pytest
 
 from app.config import EffectiveSettings
 from app.domain.csv_parser import parse_returns_csv
+from app.domain.cvar import empirical_cvar
 from app.domain.optimizer import (
     LPResult,
+    OptimizationOutcome,
     add_risk_constraint,
     build_cvar_lp,
+    optimize_portfolio,
+    solve_lp,
     solve_max_return,
     solve_min_cvar,
 )
@@ -42,7 +47,9 @@ def test_build_cvar_lp_shapes_and_risk_row():
 def test_solve_min_cvar_sample():
     returns = sample_returns()
     settings = EffectiveSettings()
-    w, cvar = solve_min_cvar(returns, max_weight=0.15, settings=settings, deadline=time.monotonic() + 10)
+    w, cvar = solve_min_cvar(
+        returns, max_weight=0.15, settings=settings, deadline=time.monotonic() + 10
+    )
     assert w.shape == (12,)
     assert w.sum() == pytest.approx(1.0, abs=1e-6)
     assert np.all(w >= -1e-6) and np.all(w <= 0.15 + 1e-6)
@@ -53,7 +60,11 @@ def test_solve_max_return_sample_binding_caps():
     returns = sample_returns()
     settings = EffectiveSettings()
     w15, c15 = solve_max_return(
-        returns, risk_level=0.015, max_weight=0.15, settings=settings, deadline=time.monotonic() + 10
+        returns,
+        risk_level=0.015,
+        max_weight=0.15,
+        settings=settings,
+        deadline=time.monotonic() + 10,
     )
     assert w15.sum() == pytest.approx(1.0, abs=1e-6)
     assert np.all(w15 >= -1e-6) and np.all(w15 <= 0.15 + 1e-6)
@@ -71,7 +82,13 @@ def test_helpers_map_infeasible_and_timeout_statuses():
     with pytest.raises(InfeasibleMaxWeightError):
         solve_min_cvar(returns, max_weight=0.05, settings=settings, deadline=time.monotonic() + 10)
     with pytest.raises(InfeasibleRiskLevelError) as exc:
-        solve_max_return(returns, risk_level=0.0125, max_weight=0.15, settings=settings, deadline=time.monotonic() + 10)
+        solve_max_return(
+            returns,
+            risk_level=0.0125,
+            max_weight=0.15,
+            settings=settings,
+            deadline=time.monotonic() + 10,
+        )
     assert exc.value.code == "infeasible_risk_level"
     with pytest.raises(RequestTimeoutError):
         solve_min_cvar(returns, max_weight=0.15, settings=settings, deadline=time.monotonic() - 1)
@@ -81,20 +98,23 @@ def test_helpers_map_infeasible_and_timeout_statuses():
 
     with pytest.raises(RequestTimeoutError):
         solve_max_return(
-            returns, risk_level=0.015, max_weight=0.15, settings=settings,
-            deadline=time.monotonic() + 10, solver=timeout_solver,
+            returns,
+            risk_level=0.015,
+            max_weight=0.15,
+            settings=settings,
+            deadline=time.monotonic() + 10,
+            solver=timeout_solver,
         )
-
-
-from app.domain.cvar import empirical_cvar
-from app.domain.optimizer import OptimizationOutcome, optimize_portfolio
 
 
 def test_sample_ratio_primary_outcome():
     returns = sample_returns()
     out = optimize_portfolio(
-        returns, risk_level=1.0, max_weight=0.15,
-        settings=EffectiveSettings(), deadline=time.monotonic() + 10,
+        returns,
+        risk_level=1.0,
+        max_weight=0.15,
+        settings=EffectiveSettings(),
+        deadline=time.monotonic() + 10,
     )
     assert isinstance(out, OptimizationOutcome)
     assert out.objective == "cvar_ratio"
@@ -113,9 +133,15 @@ def test_cap_binding_ratio_matches_max_return_boundary():
     returns = sample_returns()
     settings = EffectiveSettings()
     deadline = time.monotonic() + 10
-    out = optimize_portfolio(returns, risk_level=0.013, max_weight=0.15, settings=settings, deadline=deadline)
+    out = optimize_portfolio(
+        returns, risk_level=0.013, max_weight=0.15, settings=settings, deadline=deadline
+    )
     w_max, cvar_max = solve_max_return(
-        returns, risk_level=0.013, max_weight=0.15, settings=settings, deadline=time.monotonic() + 10
+        returns,
+        risk_level=0.013,
+        max_weight=0.15,
+        settings=settings,
+        deadline=time.monotonic() + 10,
     )
     assert out.objective == "cvar_ratio" and out.fallback is None
     assert out.achieved_cvar == pytest.approx(0.013, abs=5e-6)
@@ -151,8 +177,11 @@ def test_single_asset_feasible_and_infeasible():
 def test_exact_min_cap_boundary_one_over_n_feasible():
     returns = sample_returns()
     out = optimize_portfolio(
-        returns, risk_level=1.0, max_weight=1 / 12,
-        settings=EffectiveSettings(), deadline=time.monotonic() + 10,
+        returns,
+        risk_level=1.0,
+        max_weight=1 / 12,
+        settings=EffectiveSettings(),
+        deadline=time.monotonic() + 10,
     )
     np.testing.assert_allclose(out.weights, np.full(12, 1 / 12), atol=1e-6)
     assert out.achieved_cvar <= 1.0 + 1e-6
@@ -167,17 +196,15 @@ def test_optimizer_is_deterministic():
     assert out1.achieved_cvar == out2.achieved_cvar
 
 
-from dataclasses import replace
-
-from app.domain.optimizer import LPResult, solve_lp
-
-
 def test_degenerate_non_negative_returns_fall_back_to_max_return():
     returns = np.tile([0.01, 0.02, 0.005], (60, 1))
     settings = EffectiveSettings()
     out = optimize_portfolio(
-        returns, risk_level=0.02, max_weight=0.4,
-        settings=settings, deadline=time.monotonic() + 10,
+        returns,
+        risk_level=0.02,
+        max_weight=0.4,
+        settings=settings,
+        deadline=time.monotonic() + 10,
     )
     assert out.fallback is not None
     assert out.fallback.reason == "degenerate_cvar_ratio"
@@ -200,8 +227,11 @@ def test_max_iterations_falls_back_to_max_return():
     assert out.objective == "max_return_cvar_cap"
     assert out.iterations == 1
     w_max, cvar_max = solve_max_return(
-        returns, risk_level=1.0, max_weight=0.15,
-        settings=EffectiveSettings(), deadline=time.monotonic() + 10,
+        returns,
+        risk_level=1.0,
+        max_weight=0.15,
+        settings=EffectiveSettings(),
+        deadline=time.monotonic() + 10,
     )
     np.testing.assert_allclose(out.weights, w_max, atol=1e-5)
     assert out.achieved_cvar == pytest.approx(cvar_max, abs=1e-6)
@@ -218,16 +248,17 @@ def test_dinkelbach_solver_error_falls_back_to_max_return():
             return LPResult(status=4, x=None, message="injected solver error")
         return solve_lp(c, A_ub, b_ub, A_eq, b_eq, bounds, time_limit_s)
 
-    out = optimize_portfolio(
-        returns, 1.0, 0.15, settings, time.monotonic() + 10, solver=fail_third
-    )
+    out = optimize_portfolio(returns, 1.0, 0.15, settings, time.monotonic() + 10, solver=fail_third)
     assert out.fallback is not None
     assert out.fallback.reason == "solver_error"
     assert out.fallback.objective == "max_return_cvar_cap"
     assert out.objective == "max_return_cvar_cap"
     w_max, cvar_max = solve_max_return(
-        returns, risk_level=1.0, max_weight=0.15,
-        settings=settings, deadline=time.monotonic() + 10,
+        returns,
+        risk_level=1.0,
+        max_weight=0.15,
+        settings=settings,
+        deadline=time.monotonic() + 10,
     )
     np.testing.assert_allclose(out.weights, w_max, atol=1e-5)
     assert out.achieved_cvar == pytest.approx(cvar_max, abs=1e-6)

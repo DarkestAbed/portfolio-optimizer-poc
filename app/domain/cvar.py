@@ -52,7 +52,9 @@ def post_check_weights(
         raise SolverFailureError("Portfolio post-check failed: weights do not sum to 1")
     w = w / total
     if np.any(w > max_weight + tol):
-        raise SolverFailureError("Portfolio post-check failed: max_weight violated after normalization")
+        raise SolverFailureError(
+            "Portfolio post-check failed: max_weight violated after normalization"
+        )
 
     cvar = empirical_cvar(returns, w, alpha)
     if not math.isfinite(cvar) or cvar > risk_level + tol:

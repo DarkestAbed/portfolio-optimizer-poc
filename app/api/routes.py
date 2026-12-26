@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from typing import Annotated
 
 import anyio
 import polars as pl
@@ -61,14 +62,14 @@ def ready() -> dict[str, str]:
 async def optimize_portfolio_endpoint(
     request: Request,
     response: Response,
-    file: UploadFile = File(...),
-    risk_level: float = Form(..., gt=0, le=1.0),
-    max_weight: float = Form(..., gt=0, le=1.0),
-    min_observations: int | None = Form(None),
-    max_assets: int | None = Form(None),
-    max_observations: int | None = Form(None),
-    max_cells: int | None = Form(None),
-    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    file: Annotated[UploadFile, File(...)],
+    risk_level: Annotated[float, Form(gt=0, le=1.0)],
+    max_weight: Annotated[float, Form(gt=0, le=1.0)],
+    min_observations: Annotated[int | None, Form()] = None,
+    max_assets: Annotated[int | None, Form()] = None,
+    max_observations: Annotated[int | None, Form()] = None,
+    max_cells: Annotated[int | None, Form()] = None,
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
 ) -> OptimizePortfolioResponse:
     settings: Settings = request.app.state.settings
     principal: Principal = resolve_principal(x_api_key, settings.api_keys)

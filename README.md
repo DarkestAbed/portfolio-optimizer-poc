@@ -54,7 +54,7 @@ Success headers: `X-Request-ID`, `X-API-Version`, `X-Optimization-Objective`, `X
 
 Errors use `{"detail": {"code": "...", "message": "...", "context": {...}}}` (no raw values/tracebacks/keys). Codes include: 415 `unsupported_file_type`; 413 `file_too_large`; 422 `validation_error`, `invalid_csv`, `incomplete_data`, `invalid_numeric`, `non_finite_value` (names ticker/date/kind), `duplicate_ticker`, `blank_ticker`, `invalid_date`, `insufficient_data`, `limit_exceeded`, `infeasible_max_weight`, `infeasible_risk_level`, `invalid_override`, `override_limit_exceeded`; 409 `idempotency_conflict`; 401 `invalid_api_key`; 403 `admin_key_required`; 429 `rate_limited`, `quota_exceeded`, `concurrency_limit`; 504 `request_timeout`; 500 `solver_failure`/`internal_error` (generic bodies).
 
-Other routes: `GET /health`, `GET /ready`, `GET /metrics` (Prometheus text; `METRICS_ENABLED=true` default). `/docs`, `/redoc`, `/openapi.json` are **disabled by default** (`DOCS_ENABLED=true` enables them locally).
+Other routes: `GET /health`, `GET /ready`, `GET /metrics` (Prometheus text; `METRICS_ENABLED=true` default). `/docs`, `/redoc`, `/openapi.json` are **enabled by default** for documentation (Swagger UI + OpenAPI schema); set `DOCS_ENABLED=false` to disable them in locked-down environments.
 
 ### Idempotency
 
@@ -85,7 +85,7 @@ All configuration is read from environment variables (`Settings.from_env`); **no
 | `RATE_LIMIT_ENABLED` / `RATE_LIMIT_REQUESTS` / `RATE_LIMIT_WINDOW_S` | true / 60 / 60 | Token bucket rate limiting |
 | `DAILY_QUOTA_REQUESTS` / `MAX_CONCURRENT_REQUESTS` | 2000 / 8 | Daily quota and global concurrency throttle |
 | `IDEMPOTENCY_TTL_S` / `IDEMPOTENCY_MAX_ENTRIES` | 300 / 1000 | Idempotency cache |
-| `DOCS_ENABLED` / `METRICS_ENABLED` | false / true | Public docs/OpenAPI; Prometheus metrics |
+| `DOCS_ENABLED` / `METRICS_ENABLED` | true / true | Public docs/OpenAPI; Prometheus metrics |
 
 ## API keys and admin overrides
 
@@ -103,7 +103,7 @@ curl -X POST http://localhost:8000/v1/optimize-portfolio \
 ## Security hardening
 
 - Security headers on every response: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, restrictive `Content-Security-Policy`, `Permissions-Policy`; HSTS added for HTTPS/`X-Forwarded-Proto: https`.
-- No server banner (`uvicorn --no-server-header`); docs disabled by default; CORS disabled; request IDs; generic 5xx bodies; no eval/exec/pickle/shell/path writes; strict CSV validation.
+- No server banner (`uvicorn --no-server-header`); docs/OpenAPI enabled by default (disable with `DOCS_ENABLED=false`); CORS disabled; request IDs; generic 5xx bodies; no eval/exec/pickle/shell/path writes; strict CSV validation.
 - Non-root container (uid 10001); no `.env` in image; `.dockerignore` excludes `.env*`, tests/harness, docs, VCS; ASGI max body size; rate limits/quotas/concurrency; 45 s deadline; graceful worker/slot release and shutdown wait.
 
 ## Observability
@@ -153,7 +153,7 @@ fly secrets set RATE_LIMIT_REQUESTS=60 DAILY_QUOTA_REQUESTS=2000 MAX_CONCURRENT_
 fly deploy
 ```
 
-Fly HTTP service: internal port 8000, HTTPS, 1 shared CPU / 1 GiB, scale-to-zero, platform timeout 60 s (>45 s app deadline). Set `METRICS_ENABLED=true`, `DOCS_ENABLED=false`; restrict `/metrics` at the edge. Add the live URL here after deployment.
+Fly HTTP service: internal port 8000, HTTPS, 1 shared CPU / 1 GiB, scale-to-zero, platform timeout 60 s (>45 s app deadline). `DOCS_ENABLED=true` and `METRICS_ENABLED=true` are set in `fly.toml`; restrict `/metrics` at the edge if needed. Add the live URL here after deployment.
 
 ## Documentation
 

@@ -13,3 +13,11 @@ wheels/
 
 # Local secrets (cold-start .env; never commit)
 .env
+
+## ========== ##
+
+# folders
+.pytest_cache/
+.ruff_cache/
+
+# files

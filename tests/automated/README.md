@@ -59,7 +59,7 @@ Environment overrides: `HARNESS_PORT` (18080), `HARNESS_LIMITED_PORT` (18082), `
    `rate_limited` + `Retry-After`/headers), per-key daily quota (`QD` key quota 3: 3x200 then 429
    `quota_exceeded`), and global concurrency throttle (6 overlapping requests with concurrency 1:
    at least one 200 and one 429 `concurrency_limit`).
-8. **Cyber assessment** — sensitive paths, docs/OpenAPI disabled (WARN if enabled), metrics
+8. **Cyber assessment** — sensitive paths, docs/OpenAPI enabled check (PASS when 200), metrics
    endpoint exposure warning, missing hardening headers/server banner, CORS, TRACE/DELETE,
    response/log leak scan, API key secrecy in logs, non-root container, no `.env` in container,
    no `.env` tracked / `.env` dockerignored / no local `.env` (POC), TLS warning, rate limit

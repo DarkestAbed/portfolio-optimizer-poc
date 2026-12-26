@@ -76,5 +76,5 @@ Fly.io deployment: ship stdout/stderr to Fly logs (or a log drain/OpenTelemetry 
 
 - Stateless service; scale horizontally on Fly machines; in-memory rate limiting/idempotency are per-machine, so use Fly edge rate limiting/shared store for multi-machine production.
 - Limits: 10 MiB upload, 500 assets, 10,000 rows, 1,000,000 cells, default 60 min observations, 45 s deadline, default 60 req/min, 2000 req/day, 8 concurrent requests (per-key overrides supported; admin overrides bounded).
-- Container runs non-root, no `.env` in image (all configuration via Fly secrets/env vars), no server banner, docs disabled by default, security headers enabled, ASGI max body size enforced (413).
+- Container runs non-root, no `.env` in image (all configuration via Fly secrets/env vars), no server banner, docs/OpenAPI enabled by default for documentation (`DOCS_ENABLED=true`; disable with `false` if required), security headers enabled, ASGI max body size enforced (413).
 - POC idempotency TTL 300 s / 1000 entries in memory; production multi-machine requires shared cache (Redis/Upstash) or sticky routing.

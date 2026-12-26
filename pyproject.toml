@@ -1,7 +1,7 @@
 [project]
-name = "solution"
-version = "0.1.0"
-description = "Add your description here"
+name = "fintual-exercise-portfolio-optimizer-poc"
+version = "1.0.0"
+description = "Fintual's software engineering coding problem - POC solution"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

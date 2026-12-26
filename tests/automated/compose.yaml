@@ -14,7 +14,7 @@ services:
       IDEMPOTENCY_TTL_S: "300"
       IDEMPOTENCY_MAX_ENTRIES: "1000"
       SHUTDOWN_GRACE_S: "10"
-      DOCS_ENABLED: ${DOCS_ENABLED:-false}
+      DOCS_ENABLED: ${DOCS_ENABLED:-true}
       METRICS_ENABLED: ${METRICS_ENABLED:-true}
     restart: "no"
     healthcheck:
@@ -37,7 +37,7 @@ services:
       MAX_CONCURRENT_REQUESTS: "1"
       IDEMPOTENCY_TTL_S: "60"
       SHUTDOWN_GRACE_S: "5"
-      DOCS_ENABLED: "false"
+      DOCS_ENABLED: "true"
       METRICS_ENABLED: "true"
     restart: "no"
     healthcheck:

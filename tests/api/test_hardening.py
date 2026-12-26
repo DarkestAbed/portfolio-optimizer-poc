@@ -49,12 +49,18 @@ def test_security_headers_present_on_error(fast_client, sample_csv_bytes):
     assert resp.headers["X-API-Version"] == "v1"
 
 
-def test_docs_disabled_by_default_and_enabled_by_setting(fast_client):
-    assert fast_client.get("/docs").status_code == 404
-    assert fast_client.get("/openapi.json").status_code == 404
-    enabled = TestClient(create_app(replace(Settings(), docs_enabled=True)))
-    assert enabled.get("/docs").status_code == 200
-    assert enabled.get("/openapi.json").status_code == 200
+def test_docs_enabled_by_default_and_can_be_disabled(fast_client):
+    docs = fast_client.get("/docs")
+    assert docs.status_code == 200
+    assert "swagger" in docs.text.lower()
+    openapi_response = fast_client.get("/openapi.json")
+    assert openapi_response.status_code == 200
+    openapi = openapi_response.json()
+    assert "/v1/optimize-portfolio" in openapi["paths"]
+    assert "/optimize-portfolio" in openapi["paths"]
+    disabled = TestClient(create_app(replace(Settings(), docs_enabled=False)))
+    assert disabled.get("/docs").status_code == 404
+    assert disabled.get("/openapi.json").status_code == 404
 
 
 def test_metrics_endpoint_and_counters(fast_client, sample_csv_bytes):

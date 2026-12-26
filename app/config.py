@@ -78,7 +78,7 @@ class Settings:
     idempotency_ttl_s: float = 300.0
     idempotency_max_entries: int = 1000
     shutdown_grace_s: float = 10.0
-    docs_enabled: bool = False
+    docs_enabled: bool = True
     metrics_enabled: bool = True
     api_keys: Mapping[str, APIKeyEntry] = field(default_factory=dict)
 
@@ -136,7 +136,7 @@ class Settings:
             idempotency_ttl_s=get_float("IDEMPOTENCY_TTL_S", 300.0),
             idempotency_max_entries=get_int("IDEMPOTENCY_MAX_ENTRIES", 1000),
             shutdown_grace_s=get_float("SHUTDOWN_GRACE_S", 10.0),
-            docs_enabled=get_bool("DOCS_ENABLED", False),
+            docs_enabled=get_bool("DOCS_ENABLED", True),
             metrics_enabled=get_bool("METRICS_ENABLED", True),
             api_keys=parse_api_keys(values.get("API_KEYS_JSON")),
         )

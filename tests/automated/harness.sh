@@ -512,15 +512,15 @@ cyber_checks() {
 
   http_run CY_DOCS "$BASE_URL/docs"
   if [[ "$HTTP_STATUS" == "200" ]]; then
-    record WARN CY_DOCS cyber "Public /docs endpoint exposed (POC)" "status=200; restrict at gateway in production"
+    record PASS CY_DOCS docs "Public /docs enabled by configuration" "status=200; Swagger UI served; protect via gateway if required"
   else
-    record PASS CY_DOCS cyber "Public /docs endpoint exposure" "status=$HTTP_STATUS"
+    record WARN CY_DOCS docs "Public /docs endpoint exposure" "status=$HTTP_STATUS (DOCS_ENABLED=$DOCS_ENABLED)"
   fi
   http_run CY_OPENAPI "$BASE_URL/openapi.json"
   if [[ "$HTTP_STATUS" == "200" ]]; then
-    record WARN CY_OPENAPI cyber "Public /openapi.json exposed (POC)" "status=200"
+    record PASS CY_OPENAPI docs "Public /openapi.json enabled by configuration" "status=200; OpenAPI schema served"
   else
-    record PASS CY_OPENAPI cyber "Public /openapi.json exposure" "status=$HTTP_STATUS"
+    record WARN CY_OPENAPI docs "Public /openapi.json exposure" "status=$HTTP_STATUS (DOCS_ENABLED=$DOCS_ENABLED)"
   fi
   http_run CY_METRICS "$BASE_URL/metrics"
   if [[ "$HTTP_STATUS" == "200" ]]; then
@@ -1007,7 +1007,7 @@ PYKEYS
   export API_RATE_LIMIT_REQUESTS="${API_RATE_LIMIT_REQUESTS:-10000}"
   export API_DAILY_QUOTA_REQUESTS="${API_DAILY_QUOTA_REQUESTS:-100000}"
   export API_MAX_CONCURRENT_REQUESTS="${API_MAX_CONCURRENT_REQUESTS:-16}"
-  export DOCS_ENABLED="${DOCS_ENABLED:-false}"
+  export DOCS_ENABLED="${DOCS_ENABLED:-true}"
   export METRICS_ENABLED="${METRICS_ENABLED:-true}"
   AUTH_AVAILABLE=1
 elif [[ -n "$USER_KEY" && -n "$ADMIN_KEY" ]]; then

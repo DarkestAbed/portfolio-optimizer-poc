@@ -6,6 +6,10 @@ primary_region = "scl"
 [build]
   dockerfile = "Dockerfile"
 
+[env]
+  DOCS_ENABLED = "true"
+  METRICS_ENABLED = "true"
+
 [http_service]
   internal_port = 8000
   force_https = true

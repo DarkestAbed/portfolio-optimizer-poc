@@ -67,7 +67,7 @@ All figures are historical and illustrative; full details are in `docs/research/
 - **SLOs and alerting:** see `docs/operations/2026-12-25-observability-slo.md` (availability 99.9%, warm p95 latency < 2 s, 504 rate, error budget, fallback-rate watch, rate-limit spikes).
 - **Logs:** structured JSON with request ID, method/path/status/duration; no raw returns or API keys. 5xx errors logged server-side with details hidden from clients.
 - **Fallback monitoring:** track `fallback` reason rates (`degenerate_cvar_ratio`, `max_iterations`, `solver_error`, `min_cvar_seed`); investigate any sustained non-zero fallback rate.
-- **Security controls:** API keys optional in POC; admin override feature restricted; security headers; docs disabled by default; rate limits, daily quotas, global concurrency throttle, ASGI max body size, non-root container, no `.env` in image, no server banner, 45 s deadline, generic 5xx responses.
+- **Security controls:** API keys optional in POC; admin override feature restricted; security headers; docs/OpenAPI enabled by default for documentation (`DOCS_ENABLED=true`; disable with `false` if required); rate limits, daily quotas, global concurrency throttle, ASGI max body size, non-root container, no `.env` in image, no server banner, 45 s deadline, generic 5xx responses.
 
 ## 7. Change control and approval
 

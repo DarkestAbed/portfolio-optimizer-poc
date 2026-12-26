@@ -493,13 +493,13 @@ Follow Superpowers TDD strictly: write one failing test, run to verify expected 
 - API contract, curl examples (normal, admin override, API key), response normal/fallback schemas, headers, error codes/messages, fallback semantics, timeout 45 s/504.
 - API keys: `.env`/`API_KEYS_JSON` format, roles/features, optional header policy, open POC mode, admin override allowlist/bounds, `.env.example`, security warning about image-baked `.env` vs runtime secrets, rotation.
 - Local dev: `uv sync`, `uv run uvicorn app.main:app --reload`, tests/lint commands.
-- Deployment/live URL/instructions (Cloud Run primary, Fly.io fallback), platform timeout 60 s (>45 s app deadline), thread env vars.
+- Deployment/live URL/instructions (Fly.io primary; account setup pending), platform timeout 60 s (>45 s app deadline), thread env vars.
 - Limitations/future work (robust CVaR/DRO, EVaR, CDaR, robust mean, benchmark inputs) and Pregunta 2 architecture summary.
 
 ### 5.9 Deployment, CI/CD, and production architecture
 
 - **Docker:** Python 3.14 slim multi-stage; copy `pyproject.toml`, `uv.lock`; `uv sync --frozen --no-dev`; copy `app/`; copy `.env` into final runtime stage per POC cold-start directive (`.env` gitignored, NOT `.dockerignore`; document image-layer secret risk; prefer runtime env-file/secrets manager; permissions 600; non-root). Env: threads=1 (`OMP/OPENBLAS/MKL`), `POLARS_MAX_THREADS` set to CPU allocation, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONUNBUFFERED=1`; port 8000; healthcheck `/health`.
-- **Cloud Run primary:** platform timeout 60 s (>45 s app deadline); memory 512 MiB-1 GiB, CPU 1-2; env vars/limits; Artifact Registry; `allow-unauthenticated` for POC; gateway/Cloud Armor rate limiting optional. **Fly.io fallback** for exercise URL.
+- **Fly.io primary:** deploy from Dockerfile (`fly deploy`), internal port 8000, HTTPS, platform timeout 60 s (>45 s app deadline), memory 1 GiB / 1 shared CPU; env vars/secrets for API keys; scale-to-zero for POC. Live deployment is deferred until the Fly.io account is available; localhost/container smoke tests cover development acceptance.
 - **CI/CD:** GitHub Actions: `uv sync --frozen`; `uv run ruff check .`; `uv run pyflakes app tests`; `uv run pytest`; Docker build; deploy workflow with OIDC/Workload Identity Federation (no long-lived keys), smoke test `/health` + sample upload + constraints; branch protection. `.env`/secrets not in CI logs.
 - **Observability:** structured JSON logs (request id, status, N/T, effective limits, objective/fallback, iterations, solver status, duration, error code; never raw returns/tickers? tickers maybe avoid; never keys); metrics: request count, latency p50/p95/p99, 4xx/5xx/504, solver duration, fallback counts by reason, infeasible rate, upload size; alerts on 5xx/timeout; optional tracing.
 - **Security:** extension/content validation, hard upload limit middleware/gateway, no eval/exec/pickle/shell/path writes, safe error mapping, constant-time API keys, no secrets logged, non-root container, locked deps + OSV/image scans, CORS off by default, HTTPS at platform, no persistence.
@@ -514,7 +514,7 @@ The implementation plan (`superpowers:writing-plans` after this spec is approved
 
 - Exact helper decomposition inside `app/domain/optimizer.py` / `cvar.py`; exact test function names.
 - `httpx2` addition/version for warning-free TestClient (verify first task).
-- CI YAML and deploy scripts (Cloud Run/Fly).
+- CI YAML and Fly.io deploy configuration (`fly.toml`; live deploy deferred until account exists).
 - Concrete `.env.example` placeholder values; Dockerfile copy details (`.env` present).
 - Minor style consistent with ruff/pyflakes/pytest.
 

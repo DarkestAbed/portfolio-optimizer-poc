@@ -6,7 +6,7 @@
 
 **Architecture:** A modular monolith in `solution/`: FastAPI routes resolve auth/effective settings and offload CSV parsing + LP optimization to a worker thread under a 45 s deadline. Polars (`has_header=True`) parses/validates and returns NumPy arrays; `domain/optimizer.py` builds sparse CVaR LPs, solves with SciPy HiGHS, runs Dinkelbach ratio iterations, and applies explicit fallbacks (`w_maxret`, then `w_min`). Results are mapped to the required JSON body/headers via Pydantic and Polars dict writing.
 
-**Tech Stack:** Python 3.14, uv, FastAPI, Uvicorn, python-multipart, Polars, NumPy, SciPy (HiGHS), python-dotenv, PyTest, httpx2, ruff, pyflakes, Docker, GitHub Actions, Cloud Run (Fly.io fallback).
+**Tech Stack:** Python 3.14, uv, FastAPI, Uvicorn, python-multipart, Polars, NumPy, SciPy (HiGHS), python-dotenv, PyTest, httpx2, ruff, pyflakes, Docker, GitHub Actions, Fly.io (live deployment deferred until account exists).
 
 **Spec:** `docs/superpowers/specs/2026-12-25-portfolio-optimization-service-design.md` (v2). Research: `docs/research/20261225-portfolio-optimization-techniques-v3.md` (authoritative), v2, v1.
 
@@ -1502,7 +1502,7 @@ SOLVER_DEADLINE_MARGIN_S=1.0
 ```
 
 - `.gitignore`: ensure `.env` is ignored (keep `.env.example` tracked).
-- `README.md`: include method (CVaR95 RU alpha=0.05 daily loss fraction; CVaR-ratio Dinkelbach LP under cap; SciPy HiGHS), why chosen, limitations, header contract (`has_header=True`, first cell date/index, remaining cells tickers, reserved `_duplicated_<digits>` suffix), CSV/completeness/no-imputation rules, limits/defaults/hard ceilings, API contract + curl examples (normal, admin override, API key), normal/fallback response schemas, headers, error codes, fallback semantics, timeout 45 s/504, API key/.env instructions/security warning, local run/test/lint commands, Docker/deployment instructions (Cloud Run primary, Fly.io fallback; platform timeout 60 s), Pregunta 2 architecture summary.
+- `README.md`: include method (CVaR95 RU alpha=0.05 daily loss fraction; CVaR-ratio Dinkelbach LP under cap; SciPy HiGHS), why chosen, limitations, header contract (`has_header=True`, first cell date/index, remaining cells tickers, reserved `_duplicated_<digits>` suffix), CSV/completeness/no-imputation rules, limits/defaults/hard ceilings, API contract + curl examples (normal, admin override, API key), normal/fallback response schemas, headers, error codes, fallback semantics, timeout 45 s/504, API key/.env instructions/security warning, local run/test/lint commands, Docker/deployment instructions (Fly.io primary; platform timeout 60 s; account setup pending), Pregunta 2 architecture summary.
 - `Dockerfile`: multi-stage Python 3.14 slim; copy `pyproject.toml`/`uv.lock`; `uv sync --frozen --no-dev`; copy `app/`, copy `.env` into final runtime stage (POC cold-start requirement; document image-layer secret risk); non-root user; env `PYTHONDONTWRITEBYTECODE=1`, `PYTHONUNBUFFERED=1`, `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`; expose 8000; `CMD [".venv/bin/uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]`.
 - `.dockerignore`: exclude `.venv`, `.git`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, tests/docs optional; **do not exclude `.env`**.
 - `.github/workflows/ci.yml`: checkout, setup uv, Python 3.14, `uv sync --frozen`, `uv run ruff check .`, `uv run pyflakes app tests`, `uv run pytest`, Docker build (no deploy secrets).
@@ -1559,8 +1559,8 @@ git commit -m "Add README, env example, Docker image, and CI workflow"
 
 - [ ] **Step 1: Choose deployment target and configure**
 
-- Check available CLI/credentials (`gcloud` for Cloud Run preferred; `flyctl` for Fly.io fallback). If neither credentials nor CLI is available, stop and report the exact blocker to the human partner; do not fake a URL.
-- Cloud Run: ensure Artifact Registry repo; build/push image (`gcloud builds submit --tag REGION-docker.pkg.dev/PROJECT/REPO/portfolio-optimizer:latest`); deploy with `--allow-unauthenticated --port 8000 --timeout 60s --memory 1Gi --cpu 1 --set-env-vars ...` or env-file/secrets for API keys per spec. Fly.io: `fly launch --dockerfile Dockerfile --internal-port 8000`, `fly deploy`, set secrets/env.
+- Check `flyctl`/Fly.io credentials. Account/CLI setup is pending per user directive; live deployment is deferred. Do not fake a URL; localhost/container smoke tests cover development acceptance.
+- Fly.io (account pending, deferred): `fly launch --copy-config --no-deploy` (or edit `fly.toml` app name), set `API_KEYS_JSON`/env secrets, `fly deploy`. No other cloud target is used.
 - Platform timeout must be 60 s (> app 45 s deadline).
 
 - [ ] **Step 2: Live acceptance smoke tests**

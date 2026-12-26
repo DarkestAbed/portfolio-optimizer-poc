@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -48,7 +48,7 @@ def main() -> int:
             stress = None
     fails = counts.get("FAIL", 0)
     summary = {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "log_dir": str(log_dir),
         "meta": meta,
         "counts": {
@@ -72,7 +72,9 @@ def main() -> int:
         "",
         f"Generated: {summary['generated_at']}",
         "",
-        f"- **Overall:** {'FAIL' if fails else 'PASS'} (FAIL={fails}, WARN={counts.get('WARN', 0)}, PASS={counts.get('PASS', 0)}, SKIP={counts.get('SKIP', 0)})",
+        f"- **Overall:** {'FAIL' if fails else 'PASS'} "
+        f"(FAIL={fails}, WARN={counts.get('WARN', 0)}, "
+        f"PASS={counts.get('PASS', 0)}, SKIP={counts.get('SKIP', 0)})",
         f"- **Mode:** {meta.get('mode', 'unknown')}",
         f"- **Base URL:** {meta.get('base_url', '')}",
         f"- **Image:** {meta.get('image', '')}",
@@ -94,11 +96,15 @@ def main() -> int:
         lat = stress.get("latency_ms", {})
         lines += [
             f"- **OK:** {stress.get('ok')}",
-            f"- **Requests:** {stress.get('completed')}/{stress.get('requests')} (concurrency {stress.get('concurrency')})",
+            f"- **Requests:** {stress.get('completed')}/{stress.get('requests')} "
+            f"(concurrency {stress.get('concurrency')})",
             f"- **Wall time:** {stress.get('wall_ms')} ms",
             f"- **Statuses:** `{json.dumps(stress.get('statuses', {}))}`",
-            f"- **Errors:** {stress.get('errors')} | **Server errors:** {stress.get('server_errors')} | **Rate limited:** {stress.get('rate_limited')}",
-            f"- **Latency ms:** min={lat.get('min')} p50={lat.get('p50')} p95={lat.get('p95')} max={lat.get('max')}",
+            f"- **Errors:** {stress.get('errors')} | "
+            f"**Server errors:** {stress.get('server_errors')} | "
+            f"**Rate limited:** {stress.get('rate_limited')}",
+            f"- **Latency ms:** min={lat.get('min')} p50={lat.get('p50')} "
+            f"p95={lat.get('p95')} max={lat.get('max')}",
         ]
     else:
         lines.append("- Not run or no stress summary available.")

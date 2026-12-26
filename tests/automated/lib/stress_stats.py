@@ -51,11 +51,14 @@ def main() -> int:
     total = sum(statuses.values())
     rate_limited = statuses.get("429", 0)
     server_errors = sum(v for k, v in statuses.items() if k.isdigit() and 500 <= int(k) <= 599)
+    successful = sum(
+        v for k, v in statuses.items() if k.isdigit() and 200 <= int(k) <= 299
+    )
     ok = (
         total == expected
         and errors == 0
         and server_errors == 0
-        and sum(v for k, v in statuses.items() if k.isdigit() and 200 <= int(k) <= 299) + rate_limited == total
+        and successful + rate_limited == total
     )
     summary = {
         "ok": ok,

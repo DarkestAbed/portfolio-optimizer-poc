@@ -1554,7 +1554,7 @@ git commit -m "Add README, env example, Docker image, and CI workflow"
 - Test: live smoke checks (no unit test files)
 
 **Interfaces:**
-- Consumes: container image + CI from Task 11; Cloud Run or Fly.io credentials; `.env` keys.
+- Consumes: container image + CI from Task 11; Fly.io credentials/CLI (account pending); `.env` keys.
 - Produces: public HTTPS URL serving the API; verified sample request; README updated.
 
 - [ ] **Step 1: Choose deployment target and configure**

@@ -1,16 +1,49 @@
-# Portfolio Optimization Service
+# Portfolio Optimization - an honest POC
 
 **English** | [Español](README.es.md)
 
-FastAPI service for Fintual's Pregunta 1 coding exercise: it receives a CSV of historical daily returns plus `risk_level` and `max_weight` via `multipart/form-data` and returns long-only, fully invested optimal portfolio weights as JSON using an empirical CVaR95 linear program.
+This repo contains a service, built with FastAPI and Python 3.14, that aims to solve the coding exercise presented by Fintual: the API receives a CSV of historical daily returns plus `risk_level` and `max_weight` via `multipart/form-data` and returns long-only, fully invested optimal portfolio weights as JSON using an empirical CVaR95 linear program.
+
+![Demo: returns.csv sent to the deployed service, JSON pretty-printed with jq](media/portfolio-demo.gif)
+
+_Demo: `returns.csv` sent to the deployed service and the JSON response pretty-printed with `jq`._
+
+**Live service:** [Swagger UI](https://portfolio-optimizer-poc.fly.dev/docs) · [ReDoc](https://portfolio-optimizer-poc.fly.dev/redoc) · `POST https://portfolio-optimizer-poc.fly.dev/optimize-portfolio`
 
 **Quick links:** [API v1 documentation](docs/documentation/2026-12-25-api-v1.md) · [Security hardening](docs/documentation/2026-12-25-security-hardening.md) · [Model governance](docs/model-governance/2026-12-25-cvar-portfolio-model-governance.md) · [Observability & SLOs](docs/operations/2026-12-25-observability-slo.md) · [License](LICENSE.md)
 
 ---
 
-## 1. Quick start (15 minutes)
+## Live service
 
-### Option A — Run locally with uv (fastest, ~2 min)
+Deployed on Fly.io (region `sjc`, scale-to-zero: the first request after idle may take a few seconds while the machine starts).
+
+| | URL |
+|---|---|
+| Base URL | `https://portfolio-optimizer-poc.fly.dev` (no page at `/`; start at `/docs`) |
+| Endpoint | `POST https://portfolio-optimizer-poc.fly.dev/optimize-portfolio` (alias of `/v1/optimize-portfolio`) |
+| Swagger UI | <https://portfolio-optimizer-poc.fly.dev/docs> |
+| ReDoc | <https://portfolio-optimizer-poc.fly.dev/redoc> |
+| OpenAPI | <https://portfolio-optimizer-poc.fly.dev/openapi.json> |
+| Health | <https://portfolio-optimizer-poc.fly.dev/health> |
+
+Try it with the exercise's exact request (using `returns.csv`):
+
+```bash
+curl -X POST https://portfolio-optimizer-poc.fly.dev/optimize-portfolio \
+    -H "Content-Type: multipart/form-data" \
+    -F "file=@returns.csv" \
+    -F "risk_level=1.0" \
+    -F "max_weight=0.15"
+```
+
+No API key is needed for testing; requests without `X-API-Key` use the anonymous rate limits (60 req/min, 2000/day per IP).
+
+---
+
+## 1. Quick start
+
+### Option A — Run locally with uv (~2 min)
 
 Requirements: Python 3.14, `uv`, `curl`.
 
@@ -54,14 +87,14 @@ fly launch --copy-config --no-deploy     # edit APP name/region in fly.toml if n
 fly secrets set API_KEYS_JSON='{"user-key-example":{"id":"user-1","role":"user","features":[]},"admin-key-example":{"id":"admin-1","role":"admin","features":["admin_overrides"]}}'
 fly deploy
 fly status
-SERVICE_URL="https://<your-app>.fly.dev"
+SERVICE_URL="https://<your-app>.fly.dev"   # this project: https://portfolio-optimizer-poc.fly.dev
 curl -sS "$SERVICE_URL/health"
 curl -sS "$SERVICE_URL/docs" | head -c 200
 curl -sS -X POST "$SERVICE_URL/v1/optimize-portfolio" \
   -F "file=@../returns.csv" -F "risk_level=1.0" -F "max_weight=0.15"
 ```
 
-`fly.toml` already sets `PORT=8000`, `DOCS_ENABLED=true`, `METRICS_ENABLED=true`, internal port 8000, 1 shared CPU / 1 GiB, and scale-to-zero. Platform timeout 60 s > 45 s app deadline. Add the live URL to this README after deploy.
+`fly.toml` already sets `PORT=8000`, `DOCS_ENABLED=true`, `METRICS_ENABLED=true`, internal port 8000, 1 shared CPU / 1 GiB, and scale-to-zero. Platform timeout 60 s > 45 s app deadline. This project is live at <https://portfolio-optimizer-poc.fly.dev/docs>.
 
 ---
 
@@ -94,13 +127,13 @@ Measured with the sample `returns.csv` and `max_weight=0.15`:
 
 `max_weight` moves both thresholds. With `max_weight=1.0` the best-ratio portfolio (mostly BIL and IAUM) has a CVaR95 of only 0.00838, so any `risk_level >= 0.00838` returns it unchanged, while `risk_level=0.008` binds and is still feasible.
 
-**Why this design:** maximizing the ratio gives a single well-defined, risk-efficient optimum, and the cap acts as a hard risk limit on top of it. If a client should instead *spend* its whole risk budget (a higher `risk_level` always giving a riskier, higher-expected-return portfolio), the objective becomes "maximize expected return subject to `CVaR95 <= risk_level`". That LP is already implemented (`solve_max_return`, used today as the first fallback), so switching is a small change.
+**Why this design:** maximizing the ratio gives a single well-defined, risk-efficient optimum, and the cap acts as a hard risk limit on top of it. If a client should instead *spend* its whole risk budget (a higher `risk_level` always giving a riskier, higher-expected-return portfolio), the objective becomes "maximize expected return subject to `CVaR95 <= risk_level`".
 
 ---
 
 ## 3. CSV contract
 
-Strict Polars parser (`has_header=True` everywhere):
+The CSV file to test must meet the following requirements:
 
 - Uploaded filename must end `.csv` (case-insensitive); no `/`, `\`, control chars.
 - First row is the header: first cell labels the date/index column (may be empty, as in `returns.csv`); every remaining header cell is a ticker. Tickers are trimmed, non-empty, unique, and must not end with the reserved Polars de-duplication suffix `_duplicated_<digits>`.
@@ -120,16 +153,16 @@ Strict Polars parser (`has_header=True` everywhere):
 - **Fallback 200:** same body plus top-level `fallback` object (`used`, `reason`, `objective`, `message`, `achieved_cvar`, `risk_level`); signalled in `X-Optimization-Fallback` too.
 - **Headers:** `X-Request-ID`, `X-API-Version`, `X-Optimization-Objective`, `X-Optimization-Fallback`, `X-CVaR95-Achieved`, rate/quota headers, security headers, optional `Idempotency-Key`/`Idempotency-Replayed`, `Retry-After` on 429.
 - **Idempotency:** optional `Idempotency-Key` (1-128 printable ASCII): same key+payload replays cached 200 with `Idempotency-Replayed: true`; different payload -> 409 `idempotency_conflict`; TTL 300 s / 1000 entries in memory.
-- **Limits:** token bucket per subject (60 req/60 s default), daily quota (2000/day), global concurrency throttle (8), 45 s deadline; 429 codes `rate_limited`, `quota_exceeded`, `concurrency_limit`; per-key overrides in `API_KEYS_JSON`.
+- **Limits:** requests per minute (60 req/60 s by default), daily quota (2000/day), global concurrency throttle (8), 45 s deadline; 429 codes `rate_limited`, `quota_exceeded`, `concurrency_limit`; per-key overrides in `API_KEYS_JSON`.
 - **Errors:** `{"detail": {"code", "message", "context"}}`; 4xx codes include `unsupported_file_type`, `file_too_large`, `validation_error`, `invalid_csv`, `incomplete_data`, `invalid_numeric`, `non_finite_value`, `duplicate_ticker`, `blank_ticker`, `invalid_date`, `insufficient_data`, `limit_exceeded`, `infeasible_max_weight`, `infeasible_risk_level`, `invalid_override`, `override_limit_exceeded`, `idempotency_conflict`, `invalid_api_key`, `admin_key_required`; 5xx `request_timeout` (504), `solver_failure`/`internal_error` (500, generic).
-- **Interactive docs:** `/docs` (Swagger UI), `/redoc`, `/openapi.json` — enabled by default; set `DOCS_ENABLED=false` to disable.
+- **Interactive docs:** `/docs` (Swagger UI), `/redoc`, `/openapi.json` — enabled by default for this POC.
 - **Other routes:** `GET /health`, `GET /ready`, `GET /metrics`.
 
 **Extensive reference (fields, CSV rules, response schemas, headers, full error table, curl examples, model semantics):** [API v1 documentation](docs/documentation/2026-12-25-api-v1.md).
 
 ---
 
-## 5. Configuration (environment variables only — no `.env`)
+## 5. Configuration
 
 No `.env` file is read or shipped. Set env vars locally, via `docker run -e`, or Fly.io secrets. `.env*` remains gitignored and dockerignored defensively.
 
@@ -185,7 +218,7 @@ curl -sS -X POST http://localhost:8000/v1/optimize-portfolio \
 
 ---
 
-## 7. Security hardening
+## 7. Applied security hardening
 
 - Env-only secrets; no `.env` in repo or image; non-root container; `.dockerignore` excludes `.env*`, tests/harness, docs, VCS.
 - Strict `.csv` extension/path filename validation; ASGI max body size before multipart parsing; bounded upload/dataset limits; strict Polars parsing/no imputation; no eval/exec/pickle/shell/path writes; formula/shell/HTML ticker payloads inert.
@@ -262,7 +295,7 @@ Bash harness in [`tests/automated/`](tests/automated/README.md): builds image, p
 bash tests/automated/harness.sh                     # full local build/compose/run/teardown
 bash tests/automated/harness.sh --keep              # keep stack for post-mortem
 HARNESS_USER_API_KEY=... HARNESS_ADMIN_API_KEY=... \
-  bash tests/automated/harness.sh --base-url https://your-app.fly.dev
+  bash tests/automated/harness.sh --base-url https://portfolio-optimizer-poc.fly.dev
 bash tests/automated/postmortem.sh                  # inspect latest run
 ```
 
@@ -275,6 +308,8 @@ Outputs: `tests/automated/logs/run-*/{report.md,summary.json,results.tsv,harness
 The Docker image honors `$PORT` (default 8000), runs non-root, reads env vars only, serves `/docs` by default, and exposes `/health`/`/ready`/`/metrics`.
 
 ### Fly.io (primary)
+
+Live deployment: <https://portfolio-optimizer-poc.fly.dev/docs> (app `portfolio-optimizer-poc`, region `sjc`). If the remote Depot builder rejects the build (seen on trial accounts without a payment method), use `fly deploy --local-only` to build with local Docker.
 
 ```bash
 fly auth login
@@ -305,7 +340,7 @@ fly status
 - **AWS ECS Fargate:** push image to ECR; create task definition (container port 8000, env/secrets from Secrets Manager/SSM, 1 vCPU/1 GiB, non-root image), ECS service behind ALB target group with health check `/health`; set ALB idle timeout 60 s; CloudWatch Logs; Application Auto Scaling; store `API_KEYS_JSON` in Secrets Manager (not task def plaintext).
 - **Azure Container Apps:** `az containerapp up --source .` or deploy ACR image; set ingress target port 8000 / `PORT`, secrets for `API_KEYS_JSON`, env `DOCS_ENABLED=true`, `METRICS_ENABLED=true`, `RATE_LIMIT_REQUESTS=60`, min/max replicas, health probes `/health`, Log Analytics.
 
-All portable deployments rely on the same image; enforce TLS, edge rate limiting/WAF, secret management, and restrict `/metrics`/docs per policy. Live Fly URL to be added after account setup.
+All portable deployments rely on the same image; enforce TLS, edge rate limiting/WAF, secret management, and restrict `/metrics`/docs per policy. Live Fly.io deployment: <https://portfolio-optimizer-poc.fly.dev/docs>.
 
 ---
 

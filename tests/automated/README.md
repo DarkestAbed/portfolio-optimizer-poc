@@ -21,9 +21,9 @@ bash tests/automated/harness.sh --keep
 # Reuse an existing image
 bash tests/automated/harness.sh --no-build
 
-# External target (e.g. Fly.io URL later); skips build/compose/limited-service tests
+# External target (the live Fly.io deployment); skips build/compose/limited-service tests
 HARNESS_USER_API_KEY=... HARNESS_ADMIN_API_KEY=... \
-  bash tests/automated/harness.sh --base-url https://your-app.fly.dev
+  bash tests/automated/harness.sh --base-url https://portfolio-optimizer-poc.fly.dev
 
 bash tests/automated/postmortem.sh            # latest run
 bash tests/automated/postmortem.sh <run-dir>

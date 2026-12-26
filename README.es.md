@@ -1,8 +1,14 @@
-# Servicio de Optimización de Portafolios
+# Optimización de Portafolios - una POC honesta
 
 [English](README.md) | **Español**
 
-Servicio FastAPI para el ejercicio Pregunta 1 de Fintual: recibe un CSV de retornos diarios históricos junto con `risk_level` y `max_weight` vía `multipart/form-data`, y devuelve como JSON los pesos óptimos de un portafolio long-only completamente invertido usando un programa lineal de CVaR95 empírico.
+Este repo contiene un servicio, construido con FastAPI y Python 3.14, que busca resolver el ejercicio de código presentado por Fintual: la API recibe un CSV de retornos diarios históricos junto con `risk_level` y `max_weight` vía `multipart/form-data`, y devuelve como JSON los pesos óptimos de un portafolio long-only completamente invertido usando un programa lineal de CVaR95 empírico.
+
+![Demo: returns.csv enviado al servicio desplegado, JSON formateado con jq](media/portfolio-demo.gif)
+
+_Demo: `returns.csv` enviado al servicio desplegado y la respuesta JSON formateada con `jq`._
+
+**Servicio desplegado:** [Swagger UI](https://portfolio-optimizer-poc.fly.dev/docs) · [ReDoc](https://portfolio-optimizer-poc.fly.dev/redoc) · `POST https://portfolio-optimizer-poc.fly.dev/optimize-portfolio`
 
 **Enlaces rápidos:** [Documentación API v1](docs/documentation/2026-12-25-api-v1.md) · [Endurecimiento de seguridad](docs/documentation/2026-12-25-security-hardening.md) · [Gobernanza del modelo](docs/model-governance/2026-12-25-cvar-portfolio-model-governance.md) · [Observabilidad y SLOs](docs/operations/2026-12-25-observability-slo.md) · [Licencia](LICENSE.md)
 
@@ -10,9 +16,36 @@ Servicio FastAPI para el ejercicio Pregunta 1 de Fintual: recibe un CSV de retor
 
 ---
 
-## 1. Inicio rápido (15 minutos)
+## Servicio desplegado
 
-### Opción A — Ejecutar localmente con uv (la más rápida, ~2 min)
+Desplegado en Fly.io (región `sjc`, scale-to-zero: la primera solicitud tras un período inactivo puede tardar unos segundos mientras la máquina arranca).
+
+| | URL |
+|---|---|
+| URL base | `https://portfolio-optimizer-poc.fly.dev` |
+| Endpoint | `POST https://portfolio-optimizer-poc.fly.dev/optimize-portfolio` (alias de `/v1/optimize-portfolio`) |
+| Swagger UI | <https://portfolio-optimizer-poc.fly.dev/docs> |
+| ReDoc | <https://portfolio-optimizer-poc.fly.dev/redoc> |
+| OpenAPI | <https://portfolio-optimizer-poc.fly.dev/openapi.json> |
+| Health | <https://portfolio-optimizer-poc.fly.dev/health> |
+
+Pruébalo con la solicitud exacta del ejercicio (utilizando `returns.csv`):
+
+```bash
+curl -X POST https://portfolio-optimizer-poc.fly.dev/optimize-portfolio \
+    -H "Content-Type: multipart/form-data" \
+    -F "file=@returns.csv" \
+    -F "risk_level=1.0" \
+    -F "max_weight=0.15"
+```
+
+No se necesita API key para probar; las solicitudes sin `X-API-Key` usan los límites anónimos (60 req/min y 2000/día por IP).
+
+---
+
+## 1. Inicio rápido
+
+### Opción A — Ejecutar localmente con uv (~2 min)
 
 Requisitos: Python 3.14, `uv`, `curl`.
 
@@ -56,14 +89,14 @@ fly launch --copy-config --no-deploy     # edita nombre/región de la app en fly
 fly secrets set API_KEYS_JSON='{"user-key-example":{"id":"user-1","role":"user","features":[]},"admin-key-example":{"id":"admin-1","role":"admin","features":["admin_overrides"]}}'
 fly deploy
 fly status
-SERVICE_URL="https://<your-app>.fly.dev"
+SERVICE_URL="https://<your-app>.fly.dev"   # este proyecto: https://portfolio-optimizer-poc.fly.dev
 curl -sS "$SERVICE_URL/health"
 curl -sS "$SERVICE_URL/docs" | head -c 200
 curl -sS -X POST "$SERVICE_URL/v1/optimize-portfolio" \
   -F "file=@../returns.csv" -F "risk_level=1.0" -F "max_weight=0.15"
 ```
 
-`fly.toml` ya define `PORT=8000`, `DOCS_ENABLED=true`, `METRICS_ENABLED=true`, puerto interno 8000, 1 CPU compartida / 1 GiB y scale-to-zero. El timeout de plataforma es 60 s (> deadline de la app de 45 s). Agrega la URL pública a este README después del despliegue.
+`fly.toml` ya define `PORT=8000`, `DOCS_ENABLED=true`, `METRICS_ENABLED=true`, puerto interno 8000, 1 CPU compartida / 1 GiB y scale-to-zero. El timeout de plataforma es 60 s (> deadline de la app de 45 s). Este proyecto está publicado en <https://portfolio-optimizer-poc.fly.dev/docs>.
 
 ---
 
@@ -96,13 +129,13 @@ Medido con el `returns.csv` de ejemplo y `max_weight=0.15`:
 
 `max_weight` desplaza ambos umbrales. Con `max_weight=1.0` el portafolio de mejor ratio (principalmente BIL e IAUM) tiene un CVaR95 de solo 0.00838, así que cualquier `risk_level >= 0.00838` lo devuelve sin cambios, mientras que `risk_level=0.008` es activo y sigue siendo factible.
 
-**Por qué este diseño:** maximizar el ratio entrega un único óptimo bien definido y eficiente en riesgo, y el techo actúa como límite duro de riesgo sobre él. Si se quisiera que el cliente *consuma* todo su presupuesto de riesgo (que un `risk_level` mayor siempre entregue un portafolio más riesgoso y de mayor retorno esperado), el objetivo pasaría a ser "maximizar el retorno esperado sujeto a `CVaR95 <= risk_level`". Ese LP ya está implementado (`solve_max_return`, usado hoy como primer fallback), así que el cambio es pequeño.
+**Por qué este diseño:** maximizar el ratio entrega un único óptimo bien definido y eficiente en riesgo, y el techo actúa como límite duro de riesgo sobre él. Si se quisiera que el cliente *consuma* todo su presupuesto de riesgo (que un `risk_level` mayor siempre entregue un portafolio más riesgoso y de mayor retorno esperado), el objetivo pasaría a ser "maximizar el retorno esperado sujeto a `CVaR95 <= risk_level`".
 
 ---
 
 ## 3. Contrato del CSV
 
-Parser Polars estricto (`has_header=True` siempre):
+El archivo CSV a probar debe cumplir una serie de características:
 
 - El archivo subido debe terminar en `.csv` (sin distinguir mayúsculas); sin `/`, `\` ni caracteres de control.
 - La primera fila es el header: la primera celda etiqueta la columna fecha/índice (puede estar vacía, como en `returns.csv`); cada celda restante es un ticker. Los tickers se recortan, no pueden estar vacíos ni duplicados, y no pueden terminar con el sufijo reservado de deduplicación de Polars `_duplicated_<digits>`.
@@ -122,16 +155,16 @@ Parser Polars estricto (`has_header=True` siempre):
 - **200 con fallback:** mismo body más objeto `fallback` de nivel superior (`used`, `reason`, `objective`, `message`, `achieved_cvar`, `risk_level`); también señalizado en `X-Optimization-Fallback`.
 - **Headers:** `X-Request-ID`, `X-API-Version`, `X-Optimization-Objective`, `X-Optimization-Fallback`, `X-CVaR95-Achieved`, headers de rate/quota, headers de seguridad, opcionales `Idempotency-Key`/`Idempotency-Replayed`, `Retry-After` en 429.
 - **Idempotencia:** `Idempotency-Key` opcional (1-128 ASCII imprimibles): misma clave+payload reproduce el 200 cacheado con `Idempotency-Replayed: true`; payload distinto -> 409 `idempotency_conflict`; TTL 300 s / 1000 entradas en memoria.
-- **Límites:** token bucket por sujeto (60 req/60 s por defecto), cuota diaria (2000/día), throttle global de concurrencia (8), deadline 45 s; códigos 429 `rate_limited`, `quota_exceeded`, `concurrency_limit`; overrides por clave en `API_KEYS_JSON`.
+- **Límites:** requests por minuto (60 req/60 s por defecto), cuota diaria (2000/día), throttle global de concurrencia (8), deadline 45 s; códigos 429 `rate_limited`, `quota_exceeded`, `concurrency_limit`; overrides por clave en `API_KEYS_JSON`.
 - **Errores:** `{"detail": {"code", "message", "context"}}`; códigos 4xx: `unsupported_file_type`, `file_too_large`, `validation_error`, `invalid_csv`, `incomplete_data`, `invalid_numeric`, `non_finite_value`, `duplicate_ticker`, `blank_ticker`, `invalid_date`, `insufficient_data`, `limit_exceeded`, `infeasible_max_weight`, `infeasible_risk_level`, `invalid_override`, `override_limit_exceeded`, `idempotency_conflict`, `invalid_api_key`, `admin_key_required`; 5xx `request_timeout` (504), `solver_failure`/`internal_error` (500, genérico).
-- **Docs interactivas:** `/docs` (Swagger UI), `/redoc`, `/openapi.json` — habilitadas por defecto; `DOCS_ENABLED=false` las desactiva.
+- **Docs interactivas:** `/docs` (Swagger UI), `/redoc`, `/openapi.json` — habilitadas por defecto para esta POC.
 - **Otras rutas:** `GET /health`, `GET /ready`, `GET /metrics`.
 
 **Referencia extensa (campos, reglas CSV, esquemas de respuesta, headers, tabla completa de errores, ejemplos curl, semántica del modelo):** [Documentación API v1](docs/documentation/2026-12-25-api-v1.md).
 
 ---
 
-## 5. Configuración (solo variables de entorno — sin `.env`)
+## 5. Configuración
 
 No se lee ni se incluye ningún archivo `.env`. Define variables de entorno localmente, con `docker run -e` o con secrets de Fly.io. Por precaución, `.env*` sigue excluido en `.gitignore` y `.dockerignore`.
 
@@ -187,7 +220,7 @@ curl -sS -X POST http://localhost:8000/v1/optimize-portfolio \
 
 ---
 
-## 7. Endurecimiento de seguridad
+## 7. Endurecimiento de seguridad aplicado
 
 - Secrets solo por entorno; sin `.env` en repo ni imagen; contenedor no-root; `.dockerignore` excluye `.env*`, tests/harness, docs y VCS.
 - Validación estricta de extensión/ruta `.csv`; tamaño máximo de body ASGI antes de parsear multipart; límites de upload/dataset; parser Polars estricto sin imputación; sin eval/exec/pickle/shell/escritura de rutas; payloads de shell/fórmulas/HTML en los tickers son inertes.
@@ -218,7 +251,7 @@ curl -sS -X POST http://localhost:8000/v1/optimize-portfolio \
 - Docker + Docker Compose para contenedor/harness
 - Opcional: Fly CLI (`flyctl`) y CLIs de Railway/GCP/AWS/Azure para despliegue
 
-### Configurar el workspace
+### Configurar el espacio de trabajo
 
 ```bash
 cd solution
@@ -256,15 +289,15 @@ uv run pyflakes app tests
 
 Cubre CSV estricto/clases de error/inyección, matemática CVaR, LP/Dinkelbach/fallback, rutas API v1 + legado, idempotencia, API keys/overrides admin, límites/cuotas/concurrencia, métricas, headers de seguridad, límite body ASGI, manejo de workers/leases/timeouts.
 
-### Harness de pruebas
+### _Harness_ de pruebas
 
-Harness Bash en [`tests/automated/`](tests/automated/README.md): construye la imagen, provisiona `api` + `api-limited` con Compose, ejecuta checks CURL funcionales/adversariales/idempotencia/límites contra el dataset de retornos, fuzz determinista, estrés, soak y evaluación cyber; guarda reportes/logs para post-mortem.
+_Harness_ Bash en [`tests/automated/`](tests/automated/README.md): construye la imagen, provisiona `api` + `api-limited` con Compose, ejecuta checks CURL funcionales/adversariales/idempotencia/límites contra el dataset de retornos, fuzz determinista, estrés, soak y evaluación cyber; guarda reportes/logs para post-mortem.
 
 ```bash
 bash tests/automated/harness.sh                     # build/compose/run/teardown local completo
 bash tests/automated/harness.sh --keep              # deja el stack para post-mortem
 HARNESS_USER_API_KEY=... HARNESS_ADMIN_API_KEY=... \
-  bash tests/automated/harness.sh --base-url https://your-app.fly.dev
+  bash tests/automated/harness.sh --base-url https://portfolio-optimizer-poc.fly.dev
 bash tests/automated/postmortem.sh                  # inspecciona la última corrida
 ```
 
@@ -277,6 +310,8 @@ Salidas: `tests/automated/logs/run-*/{report.md,summary.json,results.tsv,harness
 La imagen Docker respeta `$PORT` (default 8000), corre no-root, lee solo variables de entorno, sirve `/docs` por defecto y expone `/health`/`/ready`/`/metrics`.
 
 ### Fly.io (principal)
+
+Despliegue publicado: <https://portfolio-optimizer-poc.fly.dev/docs> (app `portfolio-optimizer-poc`, región `sjc`). Si el builder remoto Depot rechaza el build (ocurre en cuentas de prueba sin medio de pago), usa `fly deploy --local-only` para construir con Docker local.
 
 ```bash
 fly auth login
@@ -307,7 +342,7 @@ fly status
 - **AWS ECS Fargate:** sube la imagen a ECR; task definition (puerto 8000, env/secrets desde Secrets Manager/SSM, 1 vCPU/1 GiB, imagen no-root), servicio ECS tras ALB target group con health check `/health`; ALB idle timeout 60 s; CloudWatch Logs; Application Auto Scaling; guarda `API_KEYS_JSON` en Secrets Manager (no en texto plano).
 - **Azure Container Apps:** `az containerapp up --source .` o imagen ACR; ingress target port 8000 / `PORT`, secrets para `API_KEYS_JSON`, env `DOCS_ENABLED=true`, `METRICS_ENABLED=true`, `RATE_LIMIT_REQUESTS=60`, réplicas min/max, probes `/health`, Log Analytics.
 
-Todos los despliegues usan la misma imagen portable; aplica TLS, rate limiting/WAF en edge, gestión de secretos y restringe `/metrics`/docs según política. La URL pública de Fly se agregará cuando la cuenta esté lista.
+Todos los despliegues usan la misma imagen portable; aplica TLS, rate limiting/WAF en edge, gestión de secretos y restringe `/metrics`/docs según política. Despliegue en Fly.io: <https://portfolio-optimizer-poc.fly.dev/docs>.
 
 ---
 
